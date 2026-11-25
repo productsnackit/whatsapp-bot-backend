@@ -407,6 +407,55 @@ export async function readDcFile({ buffer, mime, fileName, fileUrl, fromPhone, s
   return saveDc({ parsed, fileUrl, fromPhone, source: isPdf ? source : `${source} (photo)`, by, locationId });
 }
 
+/* An Excel of DCs (the billing software's sales export): one row per item with Date,
+   Invoice No., Party Name, Item Name, Quantity, Unit…; each Invoice No. is one DC. Sale returns
+   are left out. Prices aren't taken: UnitPrice there is the cost before tax, not the MRP. */
+export function dcsFromExcel(buffer) {
+  const workbook = XLSX.read(buffer, { type: "buffer", cellDates: false });
+  const dcs = new Map();
+  for (const sheetName of workbook.SheetNames) {
+    const sheet = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, defval: "", raw: false });
+    // The same cells unformatted: a real Excel date is a day number, read without guessing its format.
+    const rawSheet = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName], { header: 1, defval: "", raw: true });
+    const headerAt = sheet.findIndex((row) => row.some((cell) => /item\s*name/i.test(String(cell))) && row.some((cell) => /^qty$|quantity/i.test(String(cell).trim())));
+    if (headerAt < 0) continue;
+    const header = sheet[headerAt].map((cell) => String(cell).trim().toLowerCase());
+    const find = (pattern) => header.findIndex((cell) => pattern.test(cell));
+    const col = {
+      date: find(/^date$|invoice\s*date|dc\s*date/), ref: find(/invoice|challan|dc\s*no|txn|bill\s*no/), party: find(/party|customer|bill\s*to/),
+      item: find(/item\s*name/), qty: find(/^qty$|quantity/), unit: find(/^unit$|uom/), type: find(/transaction\s*type|^type$/),
+    };
+    for (const [index, row] of sheet.entries()) {
+      if (index <= headerAt) continue;
+      const name = String(row[col.item] || "").replace(/\s+/g, " ").trim();
+      const qty = Number(String(row[col.qty] || "").replace(/[, ]/g, ""));
+      if (!name || !(qty > 0) || /^(grand\s*)?total$/i.test(name)) continue;
+      if (col.type >= 0 && /return|cancel/i.test(String(row[col.type]))) continue;
+      const ref = String(row[col.ref] || "").trim() || `${sheetName}`;
+      if (!dcs.has(ref)) {
+        // Dates as written in India: 05/11/2026 is 5 Nov (also 5-11-2026, 2026-11-05).
+        const serial = rawSheet[index]?.[col.date];
+        const code = typeof serial === "number" ? XLSX.SSF.parse_date_code(serial) : null;
+        const text = String(row[col.date] || "").trim();
+        const dmy = text.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/);
+        const ymd = text.match(/^(\d{4})-(\d{2})-(\d{2})/);
+        const day = code ? `${code.y}-${String(code.m).padStart(2, "0")}-${String(code.d).padStart(2, "0")}` : dmy ? `${dmy[3].length === 2 ? `20${dmy[3]}` : dmy[3]}-${dmy[2].padStart(2, "0")}-${dmy[1].padStart(2, "0")}` : ymd ? ymd[0] : null;
+        const at = day ? new Date(`${day}T12:00:00+05:30`) : null;
+        dcs.set(ref, { ref, dc_at: at && !Number.isNaN(at.getTime()) ? at : null, party: col.party >= 0 ? String(row[col.party] || "").trim() || null : null, ship_to: null, lines: [] });
+      }
+      const unit = String(row[col.unit] || "").toLowerCase();
+      dcs.get(ref).lines.push({ name, qty: qty * (/^(dozen|doz)/.test(unit) ? 12 : 1), unit: /^(kg|kgs)$/.test(unit) ? "kg" : "pcs" });
+    }
+  }
+  return [...dcs.values()];
+}
+
+export async function readDcExcel({ buffer, fileUrl, by, locationId = null }) {
+  const saved = [];
+  for (const parsed of dcsFromExcel(buffer)) saved.push(await saveDc({ parsed, fileUrl, fromPhone: null, source: "excel", by, locationId }));
+  return saved;
+}
+
 /* ---------- DCs on WhatsApp from the DC numbers ---------- */
 async function dcSenders() {
   const { rows } = await db.query("SELECT value FROM app_settings WHERE key = 'stock_dc_senders'").catch(() => ({ rows: [] }));
@@ -991,22 +1040,32 @@ export function registerLocationStockRoutes(app, { auth }) {
     const file = req.body?.file || {};
     const buffer = Buffer.from(String(file.data || "").replace(/^data:[^,]+,/, ""), "base64");
     if (!buffer.length) return res.status(400).json({ error: "Choose the DC file" });
+    const isExcel = /\.(xlsx|xls|csv)$/i.test(file.name || "") || /spreadsheet|excel|csv/i.test(file.type || "");
     // The DC itself is kept, to open from the dashboard.
-    const stored = await storeDashboardFile({ name: file.name || "DC.pdf", type: file.type || (/\.pdf$/i.test(file.name || "") ? "application/pdf" : "image/jpeg"), data: file.data }).catch(() => null);
+    const stored = await storeDashboardFile({ name: file.name || "DC.pdf", type: file.type || (/\.pdf$/i.test(file.name || "") ? "application/pdf" : isExcel ? "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" : "image/jpeg"), data: file.data }).catch(() => null);
     // Uploaded from a location's page: it goes to that location (one company can have several
     // locations with the same Bill To, so the DC's names can't tell them apart).
     const locationId = Number(req.body?.location_id) || null;
-    const dc = await readDcFile({ buffer, mime: file.type, fileName: file.name, fileUrl: stored?.url || null, fromPhone: null, source: "upload", by: who(req.user), locationId });
     // Where it went, and whether that location's latest closing stock is after it (then it's
     // already in that count and the stock doesn't change), so the upload message can say so.
-    if (dc.location_id) {
+    const withPlace = async (dc) => {
+      if (!dc.location_id) return dc;
       const { rows: place } = await db.query("SELECT name FROM audit_locations WHERE id = $1", [dc.location_id]);
       const { rows: closing } = await db.query("SELECT MAX(at) AS at FROM stock_moves WHERE location_id = $1 AND kind = 'count' AND ref LIKE 'warehouse%'", [dc.location_id]);
       dc.location_name = place[0]?.name || null;
       dc.closing_at = closing[0]?.at || null;
       dc.in_count = Boolean(dc.closing_at && new Date(dc.dc_at || dc.created_at) <= new Date(dc.closing_at));
+      return dc;
+    };
+    if (isExcel) {
+      const dcs = await readDcExcel({ buffer, fileUrl: stored?.url || null, by: who(req.user), locationId });
+      if (!dcs.length) return res.status(400).json({ error: "No DCs found in the Excel. It needs Item Name and Quantity columns (and Invoice No. for each DC)." });
+      const out = [];
+      for (const dc of dcs) out.push(await withPlace(dc));
+      return res.json({ excel: true, dcs: out });
     }
-    res.json(dc);
+    const dc = await readDcFile({ buffer, mime: file.type, fileName: file.name, fileUrl: stored?.url || null, fromPhone: null, source: "upload", by: who(req.user), locationId });
+    res.json(await withPlace(dc));
   }));
 
   app.get("/locstock/dcs", auth, guard, handle("LOCSTOCK DCS", async (req, res) => {
