@@ -524,7 +524,7 @@ async function overview({ from, to }) {
   const productKindSet = new Map(productKindRows.map((r) => [r.product_key, r.kind]));
 
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
-  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths] = await Promise.all([
+  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths, dayHours] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
     q(`SELECT machine_id, day::text AS date, ok, pay, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
@@ -557,6 +557,9 @@ async function overview({ from, to }) {
     q(`SELECT t.product_key, to_char(t.day_from, 'YYYY-MM') AS month, t.qty, t.sales::float AS amount
        FROM nutanix_product_totals t WHERE t.day_to <= $1 AND t.day_from > ($1::date - INTERVAL '12 months')
          AND NOT EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.day BETWEEN t.day_from AND t.day_to)`, [to]),
+    // Peak hours: every day's sales hour by hour.
+    q(`SELECT day::text AS date, hour, SUM(amount)::float AS amount, SUM(orders)::int AS orders, SUM(qty)::int AS qty
+       FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1, 2`),
   ]);
 
   // Day by day: every day of the range (a day with no sales shows as 0).
@@ -683,6 +686,12 @@ async function overview({ from, to }) {
     monthly: [...months.values()].sort((a, b) => a.month.localeCompare(b.month)).map((m) => ({ ...m, cash: round(m.cash), cashless: round(m.cashless), total: round(m.total) })),
     machines: [...allMachines].map((id) => machineOf(id)).map((m) => ({ ...m, sales: round(m.sales), cash: round(m.cash), cashless: round(m.cashless) })).sort((a, b) => b.sales - a.sales || a.name.localeCompare(b.name)),
     products: productList,
+    // Hour by hour (0–23): the whole range, and each day.
+    hours: Array.from({ length: 24 }, (_, hour) => {
+      const rows = dayHours.filter((r) => r.hour === hour);
+      return { hour, sales: round(rows.reduce((x, r) => x + r.amount, 0)), orders: rows.reduce((x, r) => x + r.orders, 0), units: rows.reduce((x, r) => x + r.qty, 0) };
+    }),
+    day_hours: dayHours.map((r) => ({ date: r.date, hour: r.hour, sales: round(r.amount), orders: r.orders, units: r.qty })),
     kinds: { beverage: roundKind("beverage"), snack: roundKind("snack"), combo: roundKind("combo") },
   };
 }
