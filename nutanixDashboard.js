@@ -7,9 +7,13 @@
     Kept per day, hour, machine, product, payment (cash / cashless) and success / fail.
     Beverages vs snacks: from the machine's name ("… Beverage Machine", "… Snack Machine"),
     else from the product's name.
+    Also the "Sales By Machine" report (PDF or Excel): each machine's totals for a period (a
+    month): quantity and sales, cash and cashless, with its location and supervisor. Those
+    totals count wherever there are no day-by-day sales for that machine in that period.
 ========================================================= */
 import XLSX from "xlsx";
 import { hasPage } from "./accessControl.js";
+import { pdfPages } from "./locationStock.js";
 
 let db = null;
 const IST = 5.5 * 3600 * 1000;
@@ -34,11 +38,27 @@ export async function ensureNutanix(database) {
       id SERIAL PRIMARY KEY, file_name TEXT, day_from DATE, day_to DATE, rows INTEGER, sold INTEGER, failed INTEGER,
       machines INTEGER, uploaded_by TEXT, uploaded_at TIMESTAMPTZ DEFAULT NOW()
     );
+    ALTER TABLE nutanix_machines ADD COLUMN IF NOT EXISTS location TEXT, ADD COLUMN IF NOT EXISTS supervisor TEXT, ADD COLUMN IF NOT EXISTS category TEXT;
+    ALTER TABLE nutanix_uploads ADD COLUMN IF NOT EXISTS report TEXT, ADD COLUMN IF NOT EXISTS sales NUMERIC;
+    -- "Sales By Machine": one machine's totals for a period.
+    CREATE TABLE IF NOT EXISTS nutanix_machine_totals (
+      machine_id TEXT NOT NULL, day_from DATE NOT NULL, day_to DATE NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 0, cash_qty INTEGER NOT NULL DEFAULT 0, cashless_qty INTEGER NOT NULL DEFAULT 0,
+      sales NUMERIC NOT NULL DEFAULT 0, cash_sales NUMERIC NOT NULL DEFAULT 0, cashless_sales NUMERIC NOT NULL DEFAULT 0,
+      upload_id INTEGER, PRIMARY KEY (machine_id, day_from, day_to)
+    );
   `);
 }
 
 /* ---------- What a machine / product is ---------- */
-const kindOfMachine = (name) => (/beverage|coffee|venus|tea|drink/i.test(name || "") ? "beverage" : /snack/i.test(name || "") ? "snack" : null);
+// "… Beverage Machine", "CVM" (coffee) → beverage; "… Snack Machine", "SVM", "RTE" (ready to eat) → snack; "Combo" → combo.
+const kindOfMachine = (name) => {
+  const n = name || "";
+  if (/combo/i.test(n)) return "combo";
+  if (/beverage|coffee|\bcvm\b|\btea\b|drink/i.test(n)) return "beverage";
+  if (/snack|\bsvm\b|\brte\b/i.test(n)) return "snack";
+  return null;
+};
 const DRINK = /coffee|tea\b|chai|latte|cappuccino|espresso|mocha|milk\s*shake|milkshake|lassi|juice|water|soda|cola|coke|pepsi|sprite|fanta|thums|limca|7\s*up|red\s*bull|monster|sting|energy drink|drink|beverage|buttermilk|chaas|smoothie|kombucha|tender coconut|coconut water|can\b|\d+\s*ml\b/i;
 const kindOfProduct = (name) => (DRINK.test(name || "") ? "beverage" : "snack");
 
@@ -83,6 +103,147 @@ function readRows(base64) {
   return rows;
 }
 
+/* ---------- The "Sales By Machine" report ---------- */
+const label = (text) => String(text ?? "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+const SBM_COLUMNS = {
+  id: ["machine id"], name: ["machine name"], location: ["machine location", "location"], supervisor: ["supervisor name", "supervisor"],
+  category: ["machine category", "category"], qty: ["quantity", "total quantity"], cash_qty: ["cash quantity"], cashless_qty: ["cashless quantity"],
+  sales: ["total sales"], cash_sales: ["cash sales"], cashless_sales: ["cashless sales"],
+};
+const NUMBER_KEYS = ["qty", "cash_qty", "cashless_qty", "sales", "cash_sales", "cashless_sales"];
+const isSalesByMachine = (labels) => labels.includes("machine id") && labels.includes("total sales") && !labels.some((l) => /product/.test(l));
+const num = (value) => Number(String(value ?? "").replace(/[₹,\s]/g, "")) || 0;
+
+// "Nov 1, 2026, 12:00 AM - Nov 30, 2026, 11:59 PM", or the file name "…-01Nov26_00_00_00-30Nov26_23_59_59-…".
+function periodOf(text, fileName) {
+  const day = (d, mon, y) => { const m = MONTHS[String(mon).slice(0, 3).toLowerCase()]; return m ? `${String(y).length === 2 ? `20${y}` : y}-${pad(m)}-${pad(d)}` : null; };
+  let m = String(text || "").match(/([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})[^-–]*[-–]\s*([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})/i);
+  if (m) return { from: day(m[2], m[1], m[3]), to: day(m[5], m[4], m[6]) };
+  m = String(text || "").match(/(\d{1,2})[\s/-]([a-z]{3,9})[\s/-](\d{2,4})[^-–]*[-–]\s*(\d{1,2})[\s/-]([a-z]{3,9})[\s/-](\d{2,4})/i);
+  if (m) return { from: day(m[1], m[2], m[3]), to: day(m[4], m[5], m[6]) };
+  m = String(fileName || "").match(/(\d{2})([a-z]{3})(\d{2})_\d{2}_\d{2}_\d{2}-(\d{2})([a-z]{3})(\d{2})_/i);
+  if (m) return { from: day(m[1], m[2], m[3]), to: day(m[4], m[5], m[6]) };
+  return null;
+}
+
+// The PDF: read by columns. The header gives each column's middle; each row starts at its
+// machine ID; a long name wrapped over two lines stays in its row; the six numbers come in order.
+function salesByMachineFromPdf(pages) {
+  const rows = [];
+  let text = "";
+  for (const items of pages) {
+    text += ` ${items.map((i) => i.text).join(" ")}`;
+    const idHead = items.find((i) => label(i.text) === "machine id");
+    if (!idHead) continue;
+    // Header cells (some on two lines: "Cash" over "Quantity") joined by column.
+    const band = items.filter((i) => Math.abs(i.y - idHead.y) <= 10 && i !== idHead);
+    const heads = [{ label: "machine id", x0: idHead.x, x1: idHead.x + idHead.w }];
+    for (const item of band.sort((a, b) => b.y - a.y)) {
+      const x0 = item.x;
+      const x1 = item.x + item.w;
+      const same = heads.find((h) => x0 < h.x1 - 2 && x1 > h.x0 + 2 && h.y !== undefined && Math.abs(h.y - item.y) > 3);
+      if (same) { same.label = `${same.label} ${label(item.text)}`; same.x0 = Math.min(same.x0, x0); same.x1 = Math.max(same.x1, x1); }
+      else heads.push({ label: label(item.text), x0, x1, y: item.y });
+    }
+    const columns = heads.map((h) => ({ key: Object.keys(SBM_COLUMNS).find((k) => SBM_COLUMNS[k].includes(h.label)), mid: (h.x0 + h.x1) / 2, label: h.label }));
+    const numberCols = columns.filter((c) => NUMBER_KEYS.includes(c.key)).sort((a, b) => a.mid - b.mid);
+    const textCols = columns.filter((c) => !NUMBER_KEYS.includes(c.key) && c.key !== "id");
+    const firstNumberX = Math.min(...numberCols.map((c) => c.mid)) - 30;
+    const body = items.filter((i) => i.y < idHead.y - 10 && !/^page \d+ of \d+$/i.test(i.text));
+    const anchors = body.filter((i) => /^\d{4,}$/.test(i.text) && i.x < idHead.x + idHead.w).sort((a, b) => b.y - a.y);
+    const rowsHere = anchors.map((a) => ({ anchor: a, id: a.text, cells: {}, numbers: [] }));
+    for (const item of body) {
+      if (anchors.includes(item)) continue;
+      // The row whose ID is nearest up/down (a wrapped name sits a line above or below it).
+      let best = null;
+      for (const r of rowsHere) if (!best || Math.abs(r.anchor.y - item.y) < Math.abs(best.anchor.y - item.y)) best = r;
+      if (!best || Math.abs(best.anchor.y - item.y) > 16) continue;
+      if (item.x + item.w / 2 >= firstNumberX && /^-?[\d,.]+$/.test(item.text)) { best.numbers.push(item); continue; }
+      const mid = item.x + item.w / 2;
+      const col = textCols.reduce((a, c) => (!a || Math.abs(c.mid - mid) < Math.abs(a.mid - mid) ? c : a), null);
+      if (!col?.key) continue;
+      best.cells[col.key] = best.cells[col.key] || [];
+      best.cells[col.key].push(item);
+    }
+    for (const r of rowsHere) {
+      const out = { id: r.id };
+      for (const [key, list] of Object.entries(r.cells)) out[key] = list.sort((a, b) => b.y - a.y || a.x - b.x).map((i) => i.text).join(" ").replace(/\s+/g, " ").trim();
+      const nums = r.numbers.sort((a, b) => a.x - b.x);
+      if (nums.length === numberCols.length) numberCols.forEach((c, i) => { out[c.key] = num(nums[i].text); });
+      else for (const n of nums) { const c = numberCols.reduce((a, col) => (!a || Math.abs(col.mid - (n.x + n.w / 2)) < Math.abs(a.mid - (n.x + n.w / 2)) ? col : a), null); if (c) out[c.key] = num(n.text); }
+      rows.push(out);
+    }
+  }
+  return { rows, text };
+}
+
+// The same report as Excel / CSV.
+function salesByMachineFromSheet(workbook) {
+  for (const name of workbook.SheetNames) {
+    const grid = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: true, defval: "" });
+    const headerAt = grid.findIndex((row) => isSalesByMachine(row.map(label)));
+    if (headerAt < 0) continue;
+    const header = grid[headerAt].map(label);
+    const at = Object.fromEntries(Object.entries(SBM_COLUMNS).map(([k, names]) => [k, header.findIndex((h) => names.includes(h))]));
+    const rows = [];
+    for (const row of grid.slice(headerAt + 1)) {
+      const id = String(row[at.id] ?? "").trim();
+      if (!/^\d{3,}$/.test(id)) continue;
+      const out = { id };
+      for (const [k, i] of Object.entries(at)) if (i >= 0 && k !== "id") out[k] = NUMBER_KEYS.includes(k) ? num(row[i]) : String(row[i] ?? "").trim();
+      rows.push(out);
+    }
+    const text = grid.slice(0, headerAt).flat().join(" ");
+    return { rows, text };
+  }
+  return null;
+}
+
+async function importSalesByMachine({ rows, text, fileName, by }) {
+  const period = periodOf(text, fileName);
+  if (!period?.from || !period?.to) throw Object.assign(new Error("No date range found in this Sales By Machine report."), { expose: true });
+  // Keep only Nutanix's machines when the report names them.
+  const named = rows.some((r) => /nutanix/i.test(r.name || ""));
+  const list = rows.filter((r) => r.id && (!named || /nutanix/i.test(r.name || "")));
+  if (!list.length) throw Object.assign(new Error("No Nutanix machines found in this Sales By Machine report."), { expose: true });
+  const sales = list.reduce((sum, r) => sum + (r.sales || 0), 0);
+  const qty = list.reduce((sum, r) => sum + (r.qty || 0), 0);
+  const client = await db.connect();
+  let upload;
+  try {
+    await client.query("BEGIN");
+    const saved = await client.query(
+      "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by, report, sales) VALUES ($1, $2, $3, $4, $5, 0, $6, $7, 'sales_by_machine', $8) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float",
+      [fileName || null, period.from, period.to, rows.length, qty, list.length, by || null, round(sales)]
+    );
+    upload = saved.rows[0];
+    for (const r of list) {
+      // A machine's totals for overlapping dates are replaced by the newer report.
+      await client.query("DELETE FROM nutanix_machine_totals WHERE machine_id = $1 AND day_from <= $3 AND day_to >= $2", [r.id, period.from, period.to]);
+      await client.query(
+        `INSERT INTO nutanix_machine_totals (machine_id, day_from, day_to, qty, cash_qty, cashless_qty, sales, cash_sales, cashless_sales, upload_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+        [r.id, period.from, period.to, r.qty || 0, r.cash_qty || 0, r.cashless_qty || (r.qty || 0) - (r.cash_qty || 0), r.sales || 0, r.cash_sales || 0, r.cashless_sales ?? (r.sales || 0) - (r.cash_sales || 0), upload.id]
+      );
+      await client.query(
+        `INSERT INTO nutanix_machines (machine_id, name, location, supervisor, category) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (machine_id) DO UPDATE SET name = COALESCE(NULLIF(EXCLUDED.name, ''), nutanix_machines.name),
+           location = COALESCE(NULLIF(EXCLUDED.location, ''), nutanix_machines.location),
+           supervisor = COALESCE(NULLIF(EXCLUDED.supervisor, ''), nutanix_machines.supervisor),
+           category = COALESCE(NULLIF(EXCLUDED.category, ''), nutanix_machines.category)`,
+        [r.id, r.name || r.id, r.location || null, r.supervisor || null, r.category || null]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { ...upload, report: "sales_by_machine", sold: qty, machines: list.length, only_nutanix: named };
+}
+
 // A date / time cell (Excel number, "01/12/2026", "2026-12-01 14:05", "01-Dec-2026 2:05 PM") → { day, hour }.
 function whenOf(date, time) {
   let day = null;
@@ -113,6 +274,21 @@ function whenOf(date, time) {
 }
 
 export async function importNutanixReport({ base64, fileName, by }) {
+  const buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
+  // PDF: the Sales By Machine report.
+  if (buffer.subarray(0, 5).toString() === "%PDF-") {
+    let read;
+    try { read = salesByMachineFromPdf(await pdfPages(buffer)); } catch { throw Object.assign(new Error("This PDF couldn't be read."), { expose: true }); }
+    if (!read.rows.length) throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine)."), { expose: true });
+    return importSalesByMachine({ ...read, fileName, by });
+  }
+  const workbook = XLSX.read(buffer, { type: "buffer", cellDates: false });
+  const sheet = salesByMachineFromSheet(workbook);
+  if (sheet?.rows.length) return importSalesByMachine({ ...sheet, fileName, by });
+  return importTransactions({ base64, fileName, by });
+}
+
+async function importTransactions({ base64, fileName, by }) {
   const rows = readRows(base64);
   if (!rows.length) throw new Error("This doesn't look like a Wendor transactions report (it needs Date, Machine ID and Product Name columns).");
   // A report of the whole organisation: keep only Nutanix's machines when it names them.
@@ -190,8 +366,8 @@ export async function importNutanixReport({ base64, fileName, by }) {
   }
   const dayList = [...days].sort();
   const { rows: saved } = await db.query(
-    "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at",
-    [fileName || null, dayList[0], dayList[dayList.length - 1], rows.length, sold, failed, machines.size, by || null]
+    "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by, report, sales) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'transactions', $9) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float",
+    [fileName || null, dayList[0], dayList[dayList.length - 1], rows.length, sold, failed, machines.size, by || null, round(list.filter((g) => g.ok).reduce((sum, g) => sum + g.amount, 0))]
   );
   return { ...saved[0], skipped, only_nutanix: named };
 }
@@ -199,23 +375,27 @@ export async function importNutanixReport({ base64, fileName, by }) {
 /* ---------- The numbers for the page ---------- */
 async function overview({ from, to }) {
   const today = istDay();
-  const { rows: bounds } = await db.query("SELECT MIN(day)::text AS first, MAX(day)::text AS last FROM nutanix_sales");
+  const { rows: bounds } = await db.query(
+    `SELECT (SELECT MIN(day)::text FROM nutanix_sales) AS first, (SELECT MAX(day)::text FROM nutanix_sales) AS last,
+            (SELECT MAX(day_to)::text FROM nutanix_machine_totals) AS totals_last`
+  );
   const last = bounds[0].last;
   to = /^\d{4}-\d{2}-\d{2}$/.test(to || "") ? to : last || today;
   from = /^\d{4}-\d{2}-\d{2}$/.test(from || "") ? from : addDays(to, -8);
   if (from > to) [from, to] = [to, from];
 
-  const { rows: machineRows } = await db.query("SELECT machine_id, name, kind, last_day::text FROM nutanix_machines ORDER BY name");
+  const { rows: machineRows } = await db.query("SELECT machine_id, name, kind, location, supervisor, category, last_day::text FROM nutanix_machines ORDER BY name");
   const machineInfo = new Map(machineRows.map((m) => [m.machine_id, m]));
-  const kindOf = (machineId, product) => machineInfo.get(machineId)?.kind || kindOfMachine(machineInfo.get(machineId)?.name) || kindOfProduct(product);
+  const machineKind = (id) => machineInfo.get(id)?.kind || kindOfMachine(machineInfo.get(id)?.name);
+  const kindOf = (machineId, product) => { const k = machineKind(machineId); return k && k !== "combo" ? k : kindOfProduct(product); };
   const nameOf = (machineId) => machineInfo.get(machineId)?.name || machineId;
 
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
-  const [daily, byMachine, byProduct, byHour, monthly, machineMonth] = await Promise.all([
+  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
-    q(`SELECT machine_id, day::text AS date, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
-       FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
+    q(`SELECT machine_id, day::text AS date, ok, pay, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
+       FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3, 4`),
     q(`SELECT machine_id, product, SUM(qty)::int AS qty, SUM(amount)::float AS amount
        FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1, 2`),
     q(`SELECT hour, SUM(amount)::float AS amount, SUM(orders)::int AS orders FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1`),
@@ -224,45 +404,55 @@ async function overview({ from, to }) {
        FROM nutanix_sales WHERE ok AND day > ($1::date - INTERVAL '12 months') AND day <= $1 GROUP BY 1, 2`, [to]),
     q(`SELECT machine_id, to_char(day, 'YYYY-MM') AS month, SUM(amount)::float AS amount, SUM(qty)::int AS qty
        FROM nutanix_sales WHERE ok AND day > ($1::date - INTERVAL '12 months') AND day <= $1 GROUP BY 1, 2`, [to]),
+    // Sales By Machine totals for periods inside the dates shown.
+    q(`SELECT t.*, t.day_from::text AS day_from, t.day_to::text AS day_to, t.sales::float AS sales, t.cash_sales::float AS cash_sales, t.cashless_sales::float AS cashless_sales,
+              EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.machine_id = t.machine_id AND s.day BETWEEN t.day_from AND t.day_to) AS has_days
+       FROM nutanix_machine_totals t WHERE t.day_from >= $1 AND t.day_to <= $2`),
+    q(`SELECT t.machine_id, to_char(t.day_from, 'YYYY-MM') AS month, t.qty, t.cash_qty, t.cashless_qty, t.sales::float AS sales, t.cash_sales::float AS cash_sales, t.cashless_sales::float AS cashless_sales,
+              EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.machine_id = t.machine_id AND s.day BETWEEN t.day_from AND t.day_to) AS has_days
+       FROM nutanix_machine_totals t WHERE t.day_to <= $1 AND t.day_from > ($1::date - INTERVAL '12 months')`, [to]),
   ]);
 
   // Day by day: every day of the range (a day with no sales shows as 0).
   const days = [];
   for (let d = from; d <= to && days.length < 400; d = addDays(d, 1)) days.push(d);
   const dayMap = new Map(days.map((d) => [d, { date: d, cash: 0, cashless: 0, total: 0, units: 0, orders: 0, failed: 0 }]));
-  const totals = { sales: 0, cash: 0, cashless: 0, units: 0, orders: 0, failed: 0 };
+  const totals = { sales: 0, cash: 0, cashless: 0, units: 0, orders: 0, failed: 0, order_sales: 0 };
   for (const r of daily) {
     const day = dayMap.get(r.date);
     if (!day) continue;
     if (!r.ok) { day.failed += r.orders; totals.failed += r.orders; continue; }
     day[r.pay] += r.amount; day.total += r.amount; day.units += r.qty; day.orders += r.orders;
-    totals[r.pay] += r.amount; totals.sales += r.amount; totals.units += r.qty; totals.orders += r.orders;
+    totals[r.pay] += r.amount; totals.sales += r.amount; totals.units += r.qty; totals.orders += r.orders; totals.order_sales += r.amount;
   }
 
   const months = new Map();
+  const monthOf = (key) => { if (!months.has(key)) months.set(key, { month: key, cash: 0, cashless: 0, total: 0, units: 0, orders: 0, days: 0 }); return months.get(key); };
   for (const r of monthly) {
-    const m = months.get(r.month) || { month: r.month, cash: 0, cashless: 0, total: 0, units: 0, orders: 0, days: 0 };
+    const m = monthOf(r.month);
     m[r.pay] += r.amount; m.total += r.amount; m.units += r.qty; m.orders += r.orders; m.days = Math.max(m.days, r.days);
-    months.set(r.month, m);
   }
 
-  // Machines: sales, units, orders, fails, and day by day.
+  // Machines: sales, units, orders, fails, cash / cashless, and day by day.
   const machines = new Map();
   const machineOf = (id) => {
-    if (!machines.has(id)) machines.set(id, { id, name: nameOf(id), kind: machineInfo.get(id)?.kind || kindOfMachine(nameOf(id)), sales: 0, units: 0, orders: 0, failed: 0, days: {}, months: {} });
+    if (!machines.has(id)) {
+      const info = machineInfo.get(id) || {};
+      machines.set(id, { id, name: nameOf(id), kind: machineKind(id), kind_set: Boolean(info.kind), location: info.location || "", supervisor: info.supervisor || "", sales: 0, cash: 0, cashless: 0, units: 0, cash_qty: 0, cashless_qty: 0, orders: 0, failed: 0, days: {}, months: {} });
+    }
     return machines.get(id);
   };
   for (const r of byMachine) {
     const m = machineOf(r.machine_id);
     if (!r.ok) { m.failed += r.orders; continue; }
-    m.sales += r.amount; m.units += r.qty; m.orders += r.orders;
+    m.sales += r.amount; m[r.pay] += r.amount; m.units += r.qty; m[`${r.pay}_qty`] += r.qty; m.orders += r.orders;
     m.days[r.date] = round((m.days[r.date] || 0) + r.amount);
   }
   for (const r of machineMonth) machineOf(r.machine_id).months[r.month] = round(r.amount);
 
   // Products, and beverages vs snacks.
   const products = new Map();
-  const kinds = { beverage: { sales: 0, units: 0, products: 0 }, snack: { sales: 0, units: 0, products: 0 } };
+  const kinds = { beverage: { sales: 0, units: 0, products: 0 }, snack: { sales: 0, units: 0, products: 0 }, combo: { sales: 0, units: 0, products: 0 } };
   for (const r of byProduct) {
     const kind = kindOf(r.machine_id, r.product);
     const key = `${kind}|${r.product.toLowerCase()}`;
@@ -272,19 +462,42 @@ async function overview({ from, to }) {
     kinds[kind].sales += r.amount; kinds[kind].units += r.qty;
   }
   for (const p of products.values()) kinds[p.kind].products += 1;
-  const productList = [...products.values()].map((p) => ({ ...p, sales: round(p.sales) })).sort((a, b) => b.sales - a.sales || b.units - a.units);
 
+  // Sales By Machine totals, where that machine has no day-by-day sales for that period.
+  const periods = new Map();
+  for (const t of periodTotals) {
+    if (t.has_days) continue;
+    const m = machineOf(t.machine_id);
+    m.sales += t.sales; m.cash += t.cash_sales; m.cashless += t.cashless_sales;
+    m.units += t.qty; m.cash_qty += t.cash_qty; m.cashless_qty += t.cashless_qty;
+    totals.sales += t.sales; totals.cash += t.cash_sales; totals.cashless += t.cashless_sales; totals.units += t.qty;
+    const kind = m.kind || "combo";
+    kinds[kind].sales += t.sales; kinds[kind].units += t.qty;
+    periods.set(`${t.day_from}|${t.day_to}`, { from: t.day_from, to: t.day_to });
+  }
+  for (const t of yearTotals) {
+    if (t.has_days) continue;
+    const mo = monthOf(t.month);
+    mo.cash += t.cash_sales; mo.cashless += t.cashless_sales; mo.total += t.sales; mo.units += t.qty; mo.from_totals = true;
+    const m = machineOf(t.machine_id);
+    m.months[t.month] = round((m.months[t.month] || 0) + t.sales);
+  }
+
+  const productList = [...products.values()].map((p) => ({ ...p, sales: round(p.sales) })).sort((a, b) => b.sales - a.sales || b.units - a.units);
   const peak = byHour.sort((a, b) => b.amount - a.amount)[0];
-  const active = [...machines.values()].filter((m) => m.orders > 0).length;
+  const active = [...machines.values()].filter((m) => m.orders > 0 || m.sales > 0).length;
   const allMachines = new Set([...machineInfo.keys(), ...machines.keys()]);
+  const roundKind = (k) => ({ ...kinds[k], sales: round(kinds[k].sales) });
 
   return {
-    range: { from, to, first: bounds[0].first, last },
+    range: { from, to, first: bounds[0].first, last, totals_last: bounds[0].totals_last },
+    // Periods counted from the Sales By Machine report (no day-by-day split).
+    totals_periods: [...periods.values()].sort((a, b) => a.from.localeCompare(b.from)),
     totals: {
       ...Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, round(v)])),
       days: days.length,
       avg_product: totals.units ? round(totals.sales / totals.units) : 0,
-      avg_order: totals.orders ? round(totals.sales / totals.orders) : 0,
+      avg_order: totals.orders ? round(totals.order_sales / totals.orders) : 0,
       per_day: days.length ? round(totals.sales / days.length) : 0,
       machines: allMachines.size,
       active,
@@ -293,9 +506,9 @@ async function overview({ from, to }) {
     },
     daily: [...dayMap.values()].map((d) => ({ ...d, cash: round(d.cash), cashless: round(d.cashless), total: round(d.total) })),
     monthly: [...months.values()].sort((a, b) => a.month.localeCompare(b.month)).map((m) => ({ ...m, cash: round(m.cash), cashless: round(m.cashless), total: round(m.total) })),
-    machines: [...allMachines].map((id) => machineOf(id)).map((m) => ({ ...m, sales: round(m.sales) })).sort((a, b) => b.sales - a.sales || a.name.localeCompare(b.name)),
+    machines: [...allMachines].map((id) => machineOf(id)).map((m) => ({ ...m, sales: round(m.sales), cash: round(m.cash), cashless: round(m.cashless) })).sort((a, b) => b.sales - a.sales || a.name.localeCompare(b.name)),
     products: productList,
-    kinds: { beverage: { ...kinds.beverage, sales: round(kinds.beverage.sales) }, snack: { ...kinds.snack, sales: round(kinds.snack.sales) } },
+    kinds: { beverage: roundKind("beverage"), snack: roundKind("snack"), combo: roundKind("combo") },
   };
 }
 
@@ -340,7 +553,7 @@ export function registerNutanixRoutes(app, { auth }) {
     const [data, strip, uploads] = await Promise.all([
       overview({ from: req.query.from, to: req.query.to }),
       summary(),
-      db.query("SELECT id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at FROM nutanix_uploads ORDER BY uploaded_at DESC LIMIT 5").then((r) => r.rows),
+      db.query("SELECT id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float FROM nutanix_uploads ORDER BY uploaded_at DESC LIMIT 5").then((r) => r.rows),
     ]);
     res.json({ ...data, summary: strip, uploads });
   }));
@@ -359,7 +572,7 @@ export function registerNutanixRoutes(app, { auth }) {
 
   // Beverage / snack for a machine whose name doesn't say it.
   app.patch("/nutanix/machines/:id", auth, guard, handle("NUTANIX MACHINE", async (req, res) => {
-    const kind = ["beverage", "snack"].includes(req.body?.kind) ? req.body.kind : null;
+    const kind = ["beverage", "snack", "combo"].includes(req.body?.kind) ? req.body.kind : null;
     await db.query("UPDATE nutanix_machines SET kind = $2 WHERE machine_id = $1", [req.params.id, kind]);
     res.json({ ok: true });
   }));
