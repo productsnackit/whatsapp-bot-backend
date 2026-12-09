@@ -39,6 +39,8 @@ export async function ensureNutanix(database) {
     );
     ALTER TABLE nutanix_machines ADD COLUMN IF NOT EXISTS location TEXT, ADD COLUMN IF NOT EXISTS supervisor TEXT, ADD COLUMN IF NOT EXISTS category TEXT;
     ALTER TABLE nutanix_uploads ADD COLUMN IF NOT EXISTS report TEXT, ADD COLUMN IF NOT EXISTS sales NUMERIC;
+    -- A machine with no location: Pune if its name says so, else Bangalore.
+    UPDATE nutanix_machines SET location = CASE WHEN name ~* 'pune' THEN 'Pune' ELSE 'Bangalore' END WHERE COALESCE(location, '') = '';
     -- "Sales By Machine": one machine's totals for a period.
     CREATE TABLE IF NOT EXISTS nutanix_machine_totals (
       machine_id TEXT NOT NULL, day_from DATE NOT NULL, day_to DATE NOT NULL,
@@ -60,6 +62,8 @@ export async function ensureNutanix(database) {
 }
 
 /* ---------- What a machine / product is ---------- */
+// Nutanix machines are in Bangalore, except the Pune ones (their name says Pune).
+const cityOf = (name) => (/pune/i.test(name || "") ? "Pune" : "Bangalore");
 // "… Beverage Machine", "CVM" (coffee) → beverage; "… Snack Machine", "SVM", "RTE" (ready to eat) → snack; "Combo" → combo.
 const kindOfMachine = (name) => {
   const n = name || "";
@@ -348,7 +352,7 @@ async function importSalesByMachine({ rows, text, fileName, by }) {
            location = COALESCE(NULLIF(EXCLUDED.location, ''), nutanix_machines.location),
            supervisor = COALESCE(NULLIF(EXCLUDED.supervisor, ''), nutanix_machines.supervisor),
            category = COALESCE(NULLIF(EXCLUDED.category, ''), nutanix_machines.category)`,
-        [r.id, r.name || r.id, r.location || null, r.supervisor || null, r.category || null]
+        [r.id, r.name || r.id, r.location || cityOf(r.name), r.supervisor || null, r.category || null]
       );
     }
     await client.query("COMMIT");
@@ -520,7 +524,7 @@ async function overview({ from, to }) {
   const productKindSet = new Map(productKindRows.map((r) => [r.product_key, r.kind]));
 
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
-  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals] = await Promise.all([
+  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
     q(`SELECT machine_id, day::text AS date, ok, pay, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
@@ -545,6 +549,14 @@ async function overview({ from, to }) {
               t.qty, t.cash_qty, t.cashless_qty, t.sales::float AS sales, t.cash_sales::float AS cash_sales, t.cashless_sales::float AS cashless_sales
        FROM nutanix_product_totals t WHERE t.day_from >= $1 AND t.day_to <= $2
          AND NOT EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.day BETWEEN t.day_from AND t.day_to)`),
+    // Each product day by day and month by month (for the top beverages and snacks).
+    q(`SELECT product, day::text AS date, SUM(qty)::int AS qty, SUM(amount)::float AS amount
+       FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1, 2`),
+    q(`SELECT product, to_char(day, 'YYYY-MM') AS month, SUM(qty)::int AS qty, SUM(amount)::float AS amount
+       FROM nutanix_sales WHERE ok AND day > ($1::date - INTERVAL '12 months') AND day <= $1 GROUP BY 1, 2`, [to]),
+    q(`SELECT t.product_key, to_char(t.day_from, 'YYYY-MM') AS month, t.qty, t.sales::float AS amount
+       FROM nutanix_product_totals t WHERE t.day_to <= $1 AND t.day_from > ($1::date - INTERVAL '12 months')
+         AND NOT EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.day BETWEEN t.day_from AND t.day_to)`, [to]),
   ]);
 
   // Day by day: every day of the range (a day with no sales shows as 0).
@@ -572,7 +584,7 @@ async function overview({ from, to }) {
   const machineOf = (id) => {
     if (!machines.has(id)) {
       const info = machineInfo.get(id) || {};
-      machines.set(id, { id, name: nameOf(id), kind: machineKind(id), kind_set: Boolean(info.kind), location: info.location || "", supervisor: info.supervisor || "", sales: 0, cash: 0, cashless: 0, units: 0, cash_qty: 0, cashless_qty: 0, orders: 0, failed: 0, days: {}, months: {} });
+      machines.set(id, { id, name: nameOf(id), kind: machineKind(id), kind_set: Boolean(info.kind), location: info.location || cityOf(info.name || nameOf(id)), supervisor: info.supervisor || "", sales: 0, cash: 0, cashless: 0, units: 0, cash_qty: 0, cashless_qty: 0, orders: 0, failed: 0, days: {}, months: {} });
     }
     return machines.get(id);
   };
@@ -631,6 +643,17 @@ async function overview({ from, to }) {
     const m = machineOf(t.machine_id);
     m.months[t.month] = round((m.months[t.month] || 0) + t.sales);
   }
+
+  // The top 15 beverages and top 15 snacks: their days and months (₹ and quantity).
+  const productTime = new Map();
+  const timeOf = (key) => { if (!productTime.has(key)) productTime.set(key, { days: {}, days_qty: {}, months: {}, months_qty: {} }); return productTime.get(key); };
+  const add = (map, at, v) => { map[at] = round((map[at] || 0) + v); };
+  for (const r of productDays) { const x = timeOf(productKey(r.product)); add(x.days, r.date, r.amount); add(x.days_qty, r.date, r.qty); }
+  for (const r of productMonths) { const x = timeOf(productKey(r.product)); add(x.months, r.month, r.amount); add(x.months_qty, r.month, r.qty); }
+  for (const r of productTotalMonths) { const x = timeOf(r.product_key); add(x.months, r.month, r.amount); add(x.months_qty, r.month, r.qty); }
+  const ranked = [...products.values()].sort((a, b) => b.sales - a.sales || b.units - a.units);
+  const top = new Set([...ranked.filter((p) => p.kind === "beverage").slice(0, 15), ...ranked.filter((p) => p.kind === "snack").slice(0, 15)]);
+  for (const p of top) Object.assign(p, productTime.get(p.key) || { days: {}, days_qty: {}, months: {}, months_qty: {} });
 
   const productList = [...products.values()].map((p) => ({ ...p, sales: round(p.sales), cash: round(p.cash), cashless: round(p.cashless) })).sort((a, b) => b.sales - a.sales || b.units - a.units);
   const peak = byHour.sort((a, b) => b.amount - a.amount)[0];
