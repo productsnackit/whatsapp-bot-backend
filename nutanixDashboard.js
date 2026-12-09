@@ -40,6 +40,10 @@ export async function ensureNutanix(database) {
     );
     ALTER TABLE nutanix_machines ADD COLUMN IF NOT EXISTS location TEXT, ADD COLUMN IF NOT EXISTS supervisor TEXT, ADD COLUMN IF NOT EXISTS category TEXT;
     ALTER TABLE nutanix_uploads ADD COLUMN IF NOT EXISTS report TEXT, ADD COLUMN IF NOT EXISTS sales NUMERIC;
+    -- How each sale was paid (UPI, Vend Tokens, Pluxee card, cash…), from the Payment Gateway column.
+    ALTER TABLE nutanix_sales ADD COLUMN IF NOT EXISTS method TEXT NOT NULL DEFAULT '';
+    ALTER TABLE nutanix_sales DROP CONSTRAINT IF EXISTS nutanix_sales_pkey;
+    CREATE INDEX IF NOT EXISTS nutanix_sales_day_machine ON nutanix_sales (day, machine_id);
     -- A machine with no location: Pune if its name says so, else Bangalore.
     UPDATE nutanix_machines SET location = CASE WHEN name ~* 'pune' THEN 'Pune' ELSE 'Bangalore' END WHERE COALESCE(location, '') = '';
     -- "Sales By Machine": one machine's totals for a period.
@@ -61,6 +65,19 @@ export async function ensureNutanix(database) {
     CREATE TABLE IF NOT EXISTS nutanix_product_kinds (product_key TEXT PRIMARY KEY, kind TEXT NOT NULL);
   `);
 }
+
+/* ---------- How a sale was paid ---------- */
+// Wendor's Payment Gateway: "vendekin-points" = Vend Tokens, "sodexo" = Pluxee card (Sodexo's new name), "…upi" = UPI.
+const methodOf = (gateway) => {
+  const g = String(gateway ?? "").trim().toLowerCase();
+  if (!g || g === "-") return "";
+  if (/sodexo|pluxee/.test(g)) return "pluxee";
+  if (/vendekin|points?|token/.test(g)) return "vend_tokens";
+  if (/upi/.test(g)) return "upi";
+  if (/cash/.test(g) && !/cashless|non[\s-]?cash/.test(g)) return "cash";
+  if (/card|debit|credit/.test(g)) return "card";
+  return g.slice(0, 40);
+};
 
 /* ---------- What a machine / product is ---------- */
 // Nutanix machines are in Bangalore, except the Pune ones (their name says Pune).
@@ -483,12 +500,13 @@ async function importTransactions({ buffer, fileName, by }) {
     const order = String(row.order ?? "").trim();
     // Every row is one item: two of the same thing in one order come as two rows.
     const pay = /cash/i.test(String(row.pay ?? "")) && !/cashless|non[\s-]?cash/i.test(String(row.pay ?? "")) ? "cash" : "cashless";
+    const method = methodOf(row.pay);
     const qty = Math.max(1, Math.round(Number(row.qty) || 1));
     const amount = Number(String(row.amount ?? "").replace(/[₹,\s]/g, "")) || 0;
     machines.set(machineId, String(row.machine || "").trim() || machines.get(machineId) || machineId);
     days.add(when.day);
-    const key = `${when.day}|${machineId}|${when.hour}|${product}|${pay}|${ok}`;
-    const group = groups.get(key) || { day: when.day, machine_id: machineId, hour: when.hour, product, pay, ok, qty: 0, amount: 0, orders: new Set(), lines: 0 };
+    const key = `${when.day}|${machineId}|${when.hour}|${product}|${pay}|${method}|${ok}`;
+    const group = groups.get(key) || { day: when.day, machine_id: machineId, hour: when.hour, product, pay, method, ok, qty: 0, amount: 0, orders: new Set(), lines: 0 };
     group.qty += qty;
     group.amount += amount;
     group.lines += 1;
@@ -511,10 +529,10 @@ async function importTransactions({ buffer, fileName, by }) {
     for (let i = 0; i < list.length; i += 2000) {
       const batch = list.slice(i, i + 2000);
       await client.query(
-        `INSERT INTO nutanix_sales (day, hour, machine_id, product, pay, ok, qty, amount, orders)
-         SELECT * FROM unnest($1::date[], $2::smallint[], $3::text[], $4::text[], $5::text[], $6::boolean[], $7::int[], $8::numeric[], $9::int[])`,
+        `INSERT INTO nutanix_sales (day, hour, machine_id, product, pay, ok, qty, amount, orders, method)
+         SELECT * FROM unnest($1::date[], $2::smallint[], $3::text[], $4::text[], $5::text[], $6::boolean[], $7::int[], $8::numeric[], $9::int[], $10::text[])`,
         [batch.map((g) => g.day), batch.map((g) => g.hour), batch.map((g) => g.machine_id), batch.map((g) => g.product), batch.map((g) => g.pay),
-          batch.map((g) => g.ok), batch.map((g) => g.qty), batch.map((g) => round(g.amount)), batch.map((g) => g.orders.size || g.lines)]
+          batch.map((g) => g.ok), batch.map((g) => g.qty), batch.map((g) => round(g.amount)), batch.map((g) => g.orders.size || g.lines), batch.map((g) => g.method)]
       );
     }
     for (const [id, name] of machines) {
@@ -561,7 +579,7 @@ async function overview({ from, to }) {
   const productKindSet = new Map(productKindRows.map((r) => [r.product_key, r.kind]));
 
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
-  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths, dayHours] = await Promise.all([
+  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths, dayHours, payMethods] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
     q(`SELECT machine_id, day::text AS date, ok, pay, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
@@ -596,6 +614,9 @@ async function overview({ from, to }) {
          AND NOT EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.day BETWEEN t.day_from AND t.day_to)`, [to]),
     // Peak hours: every day's sales hour by hour.
     q(`SELECT day::text AS date, hour, SUM(amount)::float AS amount, SUM(orders)::int AS orders, SUM(qty)::int AS qty
+       FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1, 2`),
+    // Payment methods, day by day.
+    q(`SELECT day::text AS date, method, SUM(amount)::float AS amount, SUM(orders)::int AS orders, SUM(qty)::int AS qty
        FROM nutanix_sales WHERE ok AND day BETWEEN $1 AND $2 GROUP BY 1, 2`),
   ]);
 
@@ -729,6 +750,13 @@ async function overview({ from, to }) {
       const rows = dayHours.filter((r) => r.hour === hour);
       return { hour, sales: round(rows.reduce((x, r) => x + r.amount, 0)), orders: rows.reduce((x, r) => x + r.orders, 0), units: rows.reduce((x, r) => x + r.qty, 0) };
     }),
+    // UPI / Vend Tokens / Pluxee card…: the whole range, and each day.
+    payments: Object.values(payMethods.reduce((acc, r) => {
+      const m = acc[r.method] || (acc[r.method] = { method: r.method, sales: 0, orders: 0, units: 0 });
+      m.sales += r.amount; m.orders += r.orders; m.units += r.qty;
+      return acc;
+    }, {})).map((m) => ({ ...m, sales: round(m.sales) })).sort((a, b) => b.sales - a.sales),
+    payments_daily: payMethods.map((r) => ({ date: r.date, method: r.method, sales: round(r.amount), orders: r.orders, units: r.qty })),
     day_hours: dayHours.map((r) => ({ date: r.date, hour: r.hour, sales: round(r.amount), orders: r.orders, units: r.qty })),
     kinds: { beverage: roundKind("beverage"), snack: roundKind("snack"), combo: roundKind("combo") },
   };
