@@ -13,7 +13,6 @@
 ========================================================= */
 import XLSX from "xlsx";
 import { hasPage } from "./accessControl.js";
-import { pdfPages } from "./locationStock.js";
 
 let db = null;
 const IST = 5.5 * 3600 * 1000;
@@ -47,6 +46,16 @@ export async function ensureNutanix(database) {
       sales NUMERIC NOT NULL DEFAULT 0, cash_sales NUMERIC NOT NULL DEFAULT 0, cashless_sales NUMERIC NOT NULL DEFAULT 0,
       upload_id INTEGER, PRIMARY KEY (machine_id, day_from, day_to)
     );
+    -- "Sales By Product": one product's totals for a period (all Nutanix machines together).
+    CREATE TABLE IF NOT EXISTS nutanix_product_totals (
+      product_key TEXT NOT NULL, name TEXT NOT NULL, code TEXT, brand TEXT, category TEXT, price NUMERIC,
+      day_from DATE NOT NULL, day_to DATE NOT NULL,
+      qty INTEGER NOT NULL DEFAULT 0, cash_qty INTEGER NOT NULL DEFAULT 0, cashless_qty INTEGER NOT NULL DEFAULT 0,
+      sales NUMERIC NOT NULL DEFAULT 0, cash_sales NUMERIC NOT NULL DEFAULT 0, cashless_sales NUMERIC NOT NULL DEFAULT 0,
+      upload_id INTEGER, PRIMARY KEY (product_key, day_from, day_to)
+    );
+    -- Beverage / snack set by hand for a product whose name doesn't say it.
+    CREATE TABLE IF NOT EXISTS nutanix_product_kinds (product_key TEXT PRIMARY KEY, kind TEXT NOT NULL);
   `);
 }
 
@@ -59,8 +68,16 @@ const kindOfMachine = (name) => {
   if (/snack|\bsvm\b|\brte\b/i.test(n)) return "snack";
   return null;
 };
-const DRINK = /coffee|tea\b|chai|latte|cappuccino|espresso|mocha|milk\s*shake|milkshake|lassi|juice|water|soda|cola|coke|pepsi|sprite|fanta|thums|limca|7\s*up|red\s*bull|monster|sting|energy drink|drink|beverage|buttermilk|chaas|smoothie|kombucha|tender coconut|coconut water|can\b|\d+\s*ml\b/i;
-const kindOfProduct = (name) => (DRINK.test(name || "") ? "beverage" : "snack");
+// A product: words that only a drink has win; then words of a snack (Dairy Milk chocolate, a coffee crunch bar); then drink words.
+const SURELY_DRINK = /\b(milk\s*shakes?|milkshakes?|thick shake|shakes?|juice|drinks?|soda|cold coffee|kombucha|seltzer|smoothie|lassi|butter\s*milk|chaasa?|chaas|latte|iced tea|beverage|mojito|coconut water|energy shots?|ors|nescafe|smoodh|mixers?)\b|\bcan\b|\d+\s*ml\b/i;
+const SURELY_SNACK = /chocolate|\bchoco\b|\bbars?\b|wafers?|cookies?|biscuits?|chips|crunch|brownie|fudge|muesli|cake|khakhra|peanuts?|makhana|crisps|kunafa|kit\s*kat|galaxy|dairy milk|\bsilk\b|\bnuts?\b|almonds?\b|cashew|\bseeds?\b|\boats\b|noodles|bhujia|\bsev\b|mixture|chikki|namkeen|kurkure|\blays\b|popcorn|puffcorn|sticks|roasted|khakhri|bourbon|cream sandwich/i;
+const DRINK = /coffee|\btea\b|\bchai\b|cappuccino|espresso|mocha|\bwater\b|\bcola\b|\bcoke\b|\bpepsi\b|sprite|\bfanta\b|thums|thumbs up|limca|mirinda|mountain dew|7\s*up|red\s*bull|monster|\bsting\b|frooti|maaza|tropicana|paper boat|gatorade|prolyte|electral|ginger ale|tonic|alo\s*frut|alofruit|friva|peping|bore\s*cha|borecha|\bmilk\b|jaljeera|aam panna|aam ras|shikanji|nimbu pani|hydration/i;
+const kindOfProduct = (name) => {
+  const n = name || "";
+  if (SURELY_DRINK.test(n)) return "beverage";
+  if (SURELY_SNACK.test(n)) return "snack";
+  return DRINK.test(n) ? "beverage" : "snack";
+};
 
 /* ---------- Reading the report ---------- */
 // Wendor's transactions report: a header row with Machine ID and Product Name, then one row per item.
@@ -126,55 +143,155 @@ function periodOf(text, fileName) {
   return null;
 }
 
-// The PDF: read by columns. The header gives each column's middle; each row starts at its
-// machine ID; a long name wrapped over two lines stays in its row; the six numbers come in order.
-function salesByMachineFromPdf(pages) {
+// Every page of a PDF (the product report runs to 40+ pages): text pieces with their place.
+async function allPdfPages(buffer) {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(buffer), isEvalSupported: false, useSystemFonts: false, disableFontFace: true, verbosity: 0 }).promise;
+  const pages = [];
+  try {
+    for (let number = 1; number <= Math.min(doc.numPages, 300); number += 1) {
+      const content = await (await doc.getPage(number)).getTextContent();
+      pages.push(content.items.filter((i) => String(i.str || "").trim()).map((i) => ({ text: String(i.str).trim(), x: i.transform[4], y: i.transform[5], w: i.width || 0 })));
+    }
+  } finally {
+    await doc.destroy().catch(() => {});
+  }
+  return pages;
+}
+
+// A Wendor report PDF, read by columns as a person would: the header gives each column's middle
+// (two-line headers like "Cash" over "Quantity" joined); each row is the line of its numbers; a
+// long name or category wrapped over lines above and below stays with the nearest row.
+function pdfReport(pages, { first, columns, numberKeys }) {
   const rows = [];
   let text = "";
   for (const items of pages) {
     text += ` ${items.map((i) => i.text).join(" ")}`;
-    const idHead = items.find((i) => label(i.text) === "machine id");
-    if (!idHead) continue;
-    // Header cells (some on two lines: "Cash" over "Quantity") joined by column.
-    const band = items.filter((i) => Math.abs(i.y - idHead.y) <= 10 && i !== idHead);
-    const heads = [{ label: "machine id", x0: idHead.x, x1: idHead.x + idHead.w }];
-    for (const item of band.sort((a, b) => b.y - a.y)) {
+    const firstHead = items.find((i) => label(i.text) === first);
+    if (!firstHead) continue;
+    const band = items.filter((i) => Math.abs(i.y - firstHead.y) <= 10);
+    const heads = [];
+    for (const item of band.sort((a, b) => b.y - a.y || a.x - b.x)) {
       const x0 = item.x;
       const x1 = item.x + item.w;
-      const same = heads.find((h) => x0 < h.x1 - 2 && x1 > h.x0 + 2 && h.y !== undefined && Math.abs(h.y - item.y) > 3);
-      if (same) { same.label = `${same.label} ${label(item.text)}`; same.x0 = Math.min(same.x0, x0); same.x1 = Math.max(same.x1, x1); }
+      const same = heads.find((h) => x0 < h.x1 - 2 && x1 > h.x0 + 2 && Math.abs(h.y - item.y) > 3);
+      if (same) { same.label = `${same.label} ${label(item.text)}`; same.x0 = Math.min(same.x0, x0); same.x1 = Math.max(same.x1, x1); same.y = item.y; }
       else heads.push({ label: label(item.text), x0, x1, y: item.y });
     }
-    const columns = heads.map((h) => ({ key: Object.keys(SBM_COLUMNS).find((k) => SBM_COLUMNS[k].includes(h.label)), mid: (h.x0 + h.x1) / 2, label: h.label }));
-    const numberCols = columns.filter((c) => NUMBER_KEYS.includes(c.key)).sort((a, b) => a.mid - b.mid);
-    const textCols = columns.filter((c) => !NUMBER_KEYS.includes(c.key) && c.key !== "id");
-    const firstNumberX = Math.min(...numberCols.map((c) => c.mid)) - 30;
-    const body = items.filter((i) => i.y < idHead.y - 10 && !/^page \d+ of \d+$/i.test(i.text));
-    const anchors = body.filter((i) => /^\d{4,}$/.test(i.text) && i.x < idHead.x + idHead.w).sort((a, b) => b.y - a.y);
-    const rowsHere = anchors.map((a) => ({ anchor: a, id: a.text, cells: {}, numbers: [] }));
+    const cols = heads.map((h) => ({ key: Object.keys(columns).find((k) => columns[k].includes(h.label)), mid: (h.x0 + h.x1) / 2 })).filter((c) => c.key);
+    const numberCols = cols.filter((c) => numberKeys.includes(c.key)).sort((a, b) => a.mid - b.mid);
+    const textCols = cols.filter((c) => !numberKeys.includes(c.key));
+    if (!numberCols.length) continue;
+    const firstNumberX = numberCols[0].mid - 35;
+    const lastCol = numberCols[numberCols.length - 1];
+    const isNumber = (i) => /^-?[\d,]+(\.\d+)?$/.test(i.text) && i.x + i.w / 2 >= firstNumberX;
+    const body = items.filter((i) => i.y < firstHead.y - 12 && !/^page \d+ of \d+$/i.test(i.text));
+    // Rows: one per number in the last column (Total Sales).
+    const anchors = body.filter((i) => isNumber(i) && Math.abs(i.x + i.w - (lastCol.mid + 30)) < 45).sort((a, b) => b.y - a.y);
+    const here = anchors.map((a) => ({ y: a.y, cells: {}, numbers: [] }));
     for (const item of body) {
-      if (anchors.includes(item)) continue;
-      // The row whose ID is nearest up/down (a wrapped name sits a line above or below it).
       let best = null;
-      for (const r of rowsHere) if (!best || Math.abs(r.anchor.y - item.y) < Math.abs(best.anchor.y - item.y)) best = r;
-      if (!best || Math.abs(best.anchor.y - item.y) > 16) continue;
-      if (item.x + item.w / 2 >= firstNumberX && /^-?[\d,.]+$/.test(item.text)) { best.numbers.push(item); continue; }
+      for (const r of here) if (!best || Math.abs(r.y - item.y) < Math.abs(best.y - item.y)) best = r;
+      if (!best) continue;
+      if (isNumber(item)) { if (Math.abs(best.y - item.y) <= 3) best.numbers.push(item); continue; }
       const mid = item.x + item.w / 2;
       const col = textCols.reduce((a, c) => (!a || Math.abs(c.mid - mid) < Math.abs(a.mid - mid) ? c : a), null);
-      if (!col?.key) continue;
-      best.cells[col.key] = best.cells[col.key] || [];
-      best.cells[col.key].push(item);
+      if (!col) continue;
+      (best.cells[col.key] = best.cells[col.key] || []).push(item);
     }
-    for (const r of rowsHere) {
-      const out = { id: r.id };
+    for (const r of here) {
+      const out = {};
       for (const [key, list] of Object.entries(r.cells)) out[key] = list.sort((a, b) => b.y - a.y || a.x - b.x).map((i) => i.text).join(" ").replace(/\s+/g, " ").trim();
       const nums = r.numbers.sort((a, b) => a.x - b.x);
+      const at = (n) => numberCols.reduce((a, c) => (!a || Math.abs(c.mid - (n.x + n.w / 2)) < Math.abs(a.mid - (n.x + n.w / 2)) ? c : a), null);
       if (nums.length === numberCols.length) numberCols.forEach((c, i) => { out[c.key] = num(nums[i].text); });
-      else for (const n of nums) { const c = numberCols.reduce((a, col) => (!a || Math.abs(col.mid - (n.x + n.w / 2)) < Math.abs(a.mid - (n.x + n.w / 2)) ? col : a), null); if (c) out[c.key] = num(n.text); }
+      else for (const n of nums) out[at(n).key] = num(n.text);
       rows.push(out);
     }
   }
   return { rows, text };
+}
+
+const salesByMachineFromPdf = (pages) => pdfReport(pages, { first: "machine id", columns: SBM_COLUMNS, numberKeys: NUMBER_KEYS });
+
+/* ---------- The "Sales By Product" report ---------- */
+const SBP_COLUMNS = {
+  code: ["product code"], name: ["product name"], brand: ["brand name", "brand"], category: ["category", "product category"], hsn: ["hsn code"],
+  price: ["price", "product price"], cash_qty: ["cash quantity"], cashless_qty: ["cashless quantity"], qty: ["total quantity", "quantity"],
+  cash_sales: ["cash sales"], cashless_sales: ["cashless sales"], sales: ["total sales"],
+};
+const SBP_NUMBERS = ["price", "cash_qty", "cashless_qty", "qty", "cash_sales", "cashless_sales", "sales"];
+const isSalesByProduct = (labels) => labels.includes("product name") && labels.includes("total sales") && !labels.includes("machine id");
+const productKey = (name) => String(name || "").toLowerCase().replace(/\s+/g, " ").replace(/\(\s+/g, "(").replace(/\s+\)/g, ")").trim();
+
+function salesByProductFromSheet(workbook) {
+  for (const name of workbook.SheetNames) {
+    const grid = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: true, defval: "" });
+    const headerAt = grid.findIndex((row) => isSalesByProduct(row.map(label)));
+    if (headerAt < 0) continue;
+    const header = grid[headerAt].map(label);
+    const at = Object.fromEntries(Object.entries(SBP_COLUMNS).map(([k, names]) => [k, header.findIndex((h) => names.includes(h))]));
+    const rows = [];
+    for (const row of grid.slice(headerAt + 1)) {
+      const out = {};
+      for (const [k, i] of Object.entries(at)) if (i >= 0) out[k] = SBP_NUMBERS.includes(k) ? num(row[i]) : String(row[i] ?? "").trim();
+      if (out.name) rows.push(out);
+    }
+    return { rows, text: grid.slice(0, headerAt).flat().join(" ") };
+  }
+  return null;
+}
+
+async function importSalesByProduct({ rows, text, fileName, by }) {
+  const period = periodOf(text, fileName);
+  if (!period?.from || !period?.to) throw Object.assign(new Error("No date range found in this Sales By Product report."), { expose: true });
+  // The same product twice (a name typed two ways) is one line.
+  const products = new Map();
+  for (const r of rows) {
+    if (!r.name) continue;
+    const codeWords = String(r.code || "").split(/\s+/).filter(Boolean);
+    r.code = codeWords.filter((w) => /\d/.test(w)).join(" ");
+    const stray = codeWords.filter((w) => !/\d/.test(w)).join(" ");
+    if (stray) r.name = `${r.name} ${stray}`;
+    const key = productKey(r.name);
+    const p = products.get(key) || { key, name: r.name.replace(/\s+/g, " ").trim(), code: r.code || "", brand: r.brand || "", category: r.category || "", price: r.price || 0, qty: 0, cash_qty: 0, cashless_qty: 0, sales: 0, cash_sales: 0, cashless_sales: 0 };
+    for (const k of ["qty", "cash_qty", "cashless_qty", "sales", "cash_sales", "cashless_sales"]) p[k] += r[k] || 0;
+    if (!p.code && r.code) p.code = r.code;
+    if (!p.brand && r.brand) p.brand = r.brand;
+    products.set(key, p);
+  }
+  const list = [...products.values()].filter((p) => p.qty || p.sales);
+  if (!list.length) throw Object.assign(new Error("No products found in this Sales By Product report."), { expose: true });
+  const sales = list.reduce((sum, p) => sum + p.sales, 0);
+  const qty = list.reduce((sum, p) => sum + p.qty, 0);
+  const client = await db.connect();
+  let upload;
+  try {
+    await client.query("BEGIN");
+    upload = (await client.query(
+      "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by, report, sales) VALUES ($1, $2, $3, $4, $5, 0, 0, $6, 'sales_by_product', $7) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float",
+      [fileName || null, period.from, period.to, rows.length, qty, by || null, round(sales)]
+    )).rows[0];
+    // The report covers every product: it replaces product totals for overlapping dates.
+    await client.query("DELETE FROM nutanix_product_totals WHERE day_from <= $2 AND day_to >= $1", [period.from, period.to]);
+    for (let i = 0; i < list.length; i += 500) {
+      const b = list.slice(i, i + 500);
+      for (const p of b) {
+        await client.query(
+          `INSERT INTO nutanix_product_totals (product_key, name, code, brand, category, price, day_from, day_to, qty, cash_qty, cashless_qty, sales, cash_sales, cashless_sales, upload_id)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)`,
+          [p.key, p.name, p.code || null, p.brand || null, p.category || null, p.price || null, period.from, period.to, p.qty, p.cash_qty, p.cashless_qty, p.sales, p.cash_sales, p.cashless_sales, upload.id]
+        );
+      }
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+  return { ...upload, report: "sales_by_product", products: list.length, sold: qty };
 }
 
 // The same report as Excel / CSV.
@@ -277,14 +394,23 @@ export async function importNutanixReport({ base64, fileName, by }) {
   const buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
   // PDF: the Sales By Machine report.
   if (buffer.subarray(0, 5).toString() === "%PDF-") {
-    let read;
-    try { read = salesByMachineFromPdf(await pdfPages(buffer)); } catch { throw Object.assign(new Error("This PDF couldn't be read."), { expose: true }); }
-    if (!read.rows.length) throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine)."), { expose: true });
-    return importSalesByMachine({ ...read, fileName, by });
+    let pages;
+    try { pages = await allPdfPages(buffer); } catch { throw Object.assign(new Error("This PDF couldn't be read."), { expose: true }); }
+    const labels = new Set(pages.flat().map((i) => label(i.text)));
+    if (labels.has("machine id")) {
+      const read = salesByMachineFromPdf(pages);
+      if (read.rows.length) return importSalesByMachine({ ...read, fileName, by });
+    } else if (labels.has("product name")) {
+      const read = pdfReport(pages, { first: "product name", columns: SBP_COLUMNS, numberKeys: SBP_NUMBERS });
+      if (read.rows.length) return importSalesByProduct({ ...read, fileName, by });
+    }
+    throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine or Sales By Product)."), { expose: true });
   }
   const workbook = XLSX.read(buffer, { type: "buffer", cellDates: false });
   const sheet = salesByMachineFromSheet(workbook);
   if (sheet?.rows.length) return importSalesByMachine({ ...sheet, fileName, by });
+  const productSheet = salesByProductFromSheet(workbook);
+  if (productSheet?.rows.length) return importSalesByProduct({ ...productSheet, fileName, by });
   return importTransactions({ base64, fileName, by });
 }
 
@@ -390,8 +516,11 @@ async function overview({ from, to }) {
   const kindOf = (machineId, product) => { const k = machineKind(machineId); return k && k !== "combo" ? k : kindOfProduct(product); };
   const nameOf = (machineId) => machineInfo.get(machineId)?.name || machineId;
 
+  const { rows: productKindRows } = await db.query("SELECT product_key, kind FROM nutanix_product_kinds");
+  const productKindSet = new Map(productKindRows.map((r) => [r.product_key, r.kind]));
+
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
-  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals] = await Promise.all([
+  const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
     q(`SELECT machine_id, day::text AS date, ok, pay, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
@@ -411,6 +540,11 @@ async function overview({ from, to }) {
     q(`SELECT t.machine_id, to_char(t.day_from, 'YYYY-MM') AS month, t.qty, t.cash_qty, t.cashless_qty, t.sales::float AS sales, t.cash_sales::float AS cash_sales, t.cashless_sales::float AS cashless_sales,
               EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.machine_id = t.machine_id AND s.day BETWEEN t.day_from AND t.day_to) AS has_days
        FROM nutanix_machine_totals t WHERE t.day_to <= $1 AND t.day_from > ($1::date - INTERVAL '12 months')`, [to]),
+    // Sales By Product totals for periods inside the dates shown, where there are no day-by-day sales.
+    q(`SELECT t.product_key, t.name, t.code, t.brand, t.price::float AS price, t.day_from::text AS day_from, t.day_to::text AS day_to,
+              t.qty, t.cash_qty, t.cashless_qty, t.sales::float AS sales, t.cash_sales::float AS cash_sales, t.cashless_sales::float AS cashless_sales
+       FROM nutanix_product_totals t WHERE t.day_from >= $1 AND t.day_to <= $2
+         AND NOT EXISTS (SELECT 1 FROM nutanix_sales s WHERE s.day BETWEEN t.day_from AND t.day_to)`),
   ]);
 
   // Day by day: every day of the range (a day with no sales shows as 0).
@@ -454,12 +588,27 @@ async function overview({ from, to }) {
   const products = new Map();
   const kinds = { beverage: { sales: 0, units: 0, products: 0 }, snack: { sales: 0, units: 0, products: 0 }, combo: { sales: 0, units: 0, products: 0 } };
   for (const r of byProduct) {
-    const kind = kindOf(r.machine_id, r.product);
-    const key = `${kind}|${r.product.toLowerCase()}`;
-    const p = products.get(key) || { name: r.product, kind, units: 0, sales: 0 };
+    const pkey = productKey(r.product);
+    const kind = productKindSet.get(pkey) || kindOf(r.machine_id, r.product);
+    const key = `${kind}|${pkey}`;
+    const p = products.get(key) || { key: pkey, name: r.product, kind, kind_set: productKindSet.has(pkey), units: 0, sales: 0, cash: 0, cashless: 0 };
     p.units += r.qty; p.sales += r.amount;
     products.set(key, p);
     kinds[kind].sales += r.amount; kinds[kind].units += r.qty;
+  }
+  // Sales By Product: every product's totals (beverage or snack by its name, or as set by hand).
+  const productPeriods = new Map();
+  for (const t of productTotals) {
+    const kind = productKindSet.get(t.product_key) || kindOfProduct(t.name);
+    const key = `${kind}|${t.product_key}`;
+    const p = products.get(key) || { key: t.product_key, name: t.name, kind, kind_set: productKindSet.has(t.product_key), units: 0, sales: 0, cash: 0, cashless: 0 };
+    p.units += t.qty; p.sales += t.sales; p.cash += t.cash_sales; p.cashless += t.cashless_sales;
+    if (t.code) p.code = t.code;
+    if (t.brand) p.brand = t.brand;
+    if (t.price) p.price = t.price;
+    products.set(key, p);
+    kinds[kind].sales += t.sales; kinds[kind].units += t.qty;
+    productPeriods.set(`${t.day_from}|${t.day_to}`, { from: t.day_from, to: t.day_to });
   }
   for (const p of products.values()) kinds[p.kind].products += 1;
 
@@ -471,8 +620,8 @@ async function overview({ from, to }) {
     m.sales += t.sales; m.cash += t.cash_sales; m.cashless += t.cashless_sales;
     m.units += t.qty; m.cash_qty += t.cash_qty; m.cashless_qty += t.cashless_qty;
     totals.sales += t.sales; totals.cash += t.cash_sales; totals.cashless += t.cashless_sales; totals.units += t.qty;
-    const kind = m.kind || "combo";
-    kinds[kind].sales += t.sales; kinds[kind].units += t.qty;
+    // Beverages vs snacks by machine type, unless the products report already split it.
+    if (!productTotals.length) { const kind = m.kind || "combo"; kinds[kind].sales += t.sales; kinds[kind].units += t.qty; }
     periods.set(`${t.day_from}|${t.day_to}`, { from: t.day_from, to: t.day_to });
   }
   for (const t of yearTotals) {
@@ -483,7 +632,7 @@ async function overview({ from, to }) {
     m.months[t.month] = round((m.months[t.month] || 0) + t.sales);
   }
 
-  const productList = [...products.values()].map((p) => ({ ...p, sales: round(p.sales) })).sort((a, b) => b.sales - a.sales || b.units - a.units);
+  const productList = [...products.values()].map((p) => ({ ...p, sales: round(p.sales), cash: round(p.cash), cashless: round(p.cashless) })).sort((a, b) => b.sales - a.sales || b.units - a.units);
   const peak = byHour.sort((a, b) => b.amount - a.amount)[0];
   const active = [...machines.values()].filter((m) => m.orders > 0 || m.sales > 0).length;
   const allMachines = new Set([...machineInfo.keys(), ...machines.keys()]);
@@ -493,6 +642,9 @@ async function overview({ from, to }) {
     range: { from, to, first: bounds[0].first, last, totals_last: bounds[0].totals_last },
     // Periods counted from the Sales By Machine report (no day-by-day split).
     totals_periods: [...periods.values()].sort((a, b) => a.from.localeCompare(b.from)),
+    // Periods whose products come from the Sales By Product report.
+    product_periods: [...productPeriods.values()].sort((a, b) => a.from.localeCompare(b.from)),
+    kinds_by: productTotals.length ? "product" : periodTotals.length ? "machine" : "product",
     totals: {
       ...Object.fromEntries(Object.entries(totals).map(([k, v]) => [k, round(v)])),
       days: days.length,
@@ -561,13 +713,24 @@ export function registerNutanixRoutes(app, { auth }) {
   app.post("/nutanix/upload", auth, guard, handle("NUTANIX UPLOAD", async (req, res) => {
     try {
       const result = await importNutanixReport({ base64: req.body?.file?.data, fileName: req.body?.file?.name, by: req.user?.name || req.user?.username });
-      res.locals.activity = { section: "Nutanix", action: `Uploaded Nutanix sales ${result.day_from} to ${result.day_to} (${result.sold} items sold)` };
+      res.locals.activity = { section: "Nutanix", action: `Uploaded Nutanix ${result.report === "sales_by_product" ? "sales by product" : result.report === "sales_by_machine" ? "sales by machine" : "sales"} ${result.day_from} to ${result.day_to} (${result.sold} items sold)` };
       res.json(result);
     } catch (err) {
       if (!/^(This doesn't|No )/.test(err.message)) throw err;
       err.expose = true;
       throw err;
     }
+  }));
+
+  // Beverage / snack for a product whose name doesn't say it ("auto" goes back to the name).
+  app.patch("/nutanix/products/:key", auth, guard, handle("NUTANIX PRODUCT", async (req, res) => {
+    const key = productKey(req.params.key);
+    if (["beverage", "snack"].includes(req.body?.kind)) {
+      await db.query("INSERT INTO nutanix_product_kinds (product_key, kind) VALUES ($1, $2) ON CONFLICT (product_key) DO UPDATE SET kind = EXCLUDED.kind", [key, req.body.kind]);
+    } else {
+      await db.query("DELETE FROM nutanix_product_kinds WHERE product_key = $1", [key]);
+    }
+    res.json({ ok: true });
   }));
 
   // Beverage / snack for a machine whose name doesn't say it.
