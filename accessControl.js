@@ -22,6 +22,7 @@ export const PAGES = {
   closing_stock: "Closing Stock",
   product_list: "Product List",
   sales_data: "Sale Data",
+  nutanix: "Nutanix dashboard",
   supply: "Fruits & Direct Supply",
   analytics: "Refund Analytics",
   invoices: "Invoices (TRIPNINE)",
@@ -131,6 +132,7 @@ const PATH_RULES = [
   // reads the locations and their expected stock), Product List (products and prices).
   [/^\/stock(\/|$)/, ["live_stock"]],
   [/^\/saledata(\/|$)/, ["sales_data"]],
+  [/^\/nutanix(\/|$)/, ["nutanix"]],
   [/^\/locstock\/(closings|catalog)(\/|$)/, ["closing_stock", "live_stock"]],
   [/^\/locstock\/(overview|locations\/\d+)$/, (method) => (method === "GET" ? ["live_stock", "closing_stock"] : ["live_stock"])],
   [/^\/locstock\/warehouse$/, ["live_stock", "closing_stock"]],

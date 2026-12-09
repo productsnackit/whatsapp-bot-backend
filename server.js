@@ -34,6 +34,7 @@ import { registerMachineRoutes } from "./machines.js";
 import { ensureMachineStock, registerMachineStockRoutes } from "./machineStock.js";
 import { ensureLocationStock, registerLocationStockRoutes, handleStockDcWhatsApp } from "./locationStock.js";
 import { ensureSalesData, registerSalesDataRoutes } from "./salesData.js";
+import { ensureNutanix, registerNutanixRoutes } from "./nutanixDashboard.js";
 import { initSupplyAnalytics, registerSupplyAnalyticsRoutes } from "./supplyAnalytics.js";
 import { registerFindingsRoutes, handleFindingWhatsApp } from "./findingsRoutes.js";
 import { registerExpiryRoutes } from "./expiryRoutes.js";
@@ -3402,6 +3403,7 @@ registerMachineRoutes(app, { auth });
 registerMachineStockRoutes(app, { auth });
 registerLocationStockRoutes(app, { auth });
 registerSalesDataRoutes(app, { auth });
+registerNutanixRoutes(app, { auth });
 registerSupplyAnalyticsRoutes(app, { auth });
 registerSupplyChallanRoutes(app, { auth });
 registerCapaOverdueRoutes(app, { auth });
@@ -4987,6 +4989,8 @@ try {
   await ensureMachineStock(db).catch((err) => console.error("LIVE STOCK SETUP ERROR:", err.message));
   await ensureLocationStock(db, { onChanged: () => io.emit("stock-changed") }).catch((err) => console.error("LOCATION STOCK SETUP ERROR:", err.message));
   ensureSalesData(db);
+  // Nutanix dashboard: Nutanix's machines on their own, from the Wendor reports uploaded there.
+  await ensureNutanix(db).catch((err) => console.error("NUTANIX SETUP ERROR:", err.message));
   initSupplyWhatsApp(db, { onChanged: () => io.emit("supply-changed") });
   // The master sheet goes to the buyer (Admin Settings) when all companies have ordered or at the cutoff.
   await ensureSupplyBuyer(db, { onChanged: () => io.emit("supply-changed") }).catch((err) => console.error("SUPPLY BUYER SETUP ERROR:", err.message));
