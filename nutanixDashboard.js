@@ -12,6 +12,7 @@
     totals count wherever there are no day-by-day sales for that machine in that period.
 ========================================================= */
 import XLSX from "xlsx";
+import zlib from "zlib";
 import { hasPage } from "./accessControl.js";
 
 let db = null;
@@ -85,18 +86,48 @@ const kindOfProduct = (name) => {
 
 /* ---------- Reading the report ---------- */
 // Wendor's transactions report: a header row with Machine ID and Product Name, then one row per item.
-function readRows(base64) {
-  const buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
-  const workbook = XLSX.read(buffer, { type: "buffer", dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellText: false, cellDates: false });
+// A CSV file read as plain text (Wendor's Transactions Log is ~17 MB a month: lighter than a workbook).
+function csvGrid(text) {
+  const grid = [];
+  let row = [];
+  let cell = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (quoted) {
+      if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i += 1; } else quoted = false; }
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ",") { row.push(cell); cell = ""; }
+    else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      row.push(cell); grid.push(row); row = []; cell = "";
+    } else cell += ch;
+  }
+  if (cell || row.length) { row.push(cell); grid.push(row); }
+  return grid;
+}
+
+// Wendor's transactions report: a header row with Machine ID and Product Name, then one row per item.
+function readRows(buffer) {
+  const isCsv = !(buffer[0] === 0x50 && buffer[1] === 0x4b) && !(buffer[0] === 0xd0 && buffer[1] === 0xcf);
+  const grids = [];
+  if (isCsv) grids.push(csvGrid(buffer.toString("utf8").replace(/^﻿/, "")));
+  else {
+    const workbook = XLSX.read(buffer, { type: "buffer", dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellText: false, cellDates: false });
+    for (const name of workbook.SheetNames) {
+      const sheet = workbook.Sheets[name];
+      grids.push((sheet["!data"] || (Array.isArray(sheet) ? sheet : [])).map((r) => (r || []).map((c) => (c == null ? "" : c.v))));
+    }
+  }
   const rows = [];
-  for (const name of workbook.SheetNames) {
-    const sheet = workbook.Sheets[name];
-    const grid = sheet["!data"] || (Array.isArray(sheet) ? sheet : []);
-    const text = (cell) => (cell == null || cell.v == null ? "" : String(cell.v).trim());
-    const label = (cell) => text(cell).toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
-    const headerAt = grid.findIndex((row) => row && row.some((cell) => /machine (id|code)|device id/.test(label(cell))) && row.some((cell) => /product( name)?|item name/.test(label(cell))));
+  // Excel-safe text like ="230083" is just 230083.
+  const clean = (v) => (typeof v === "string" ? v.trim().replace(/^="(.*)"$/, "$1") : v);
+  const labelOf = (v) => String(v ?? "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+  for (const grid of grids) {
+    const headerAt = grid.findIndex((row) => row && row.some((v) => /machine (id|code)|device id/.test(labelOf(v))) && row.some((v) => /product( name)?|item name/.test(labelOf(v))));
     if (headerAt < 0) continue;
-    const header = grid[headerAt].map(label);
+    const header = grid[headerAt].map(labelOf);
     const col = (...names) => { for (const want of names) { const at = header.findIndex((cell) => cell === want); if (at >= 0) return at; } return -1; };
     const like = (pattern) => header.findIndex((cell) => pattern.test(cell));
     const at = {
@@ -105,19 +136,21 @@ function readRows(base64) {
       order: col("order id", "transaction id", "txn id", "order no", "order number"),
       product: col("product name", "product", "item name"),
       qty: col("quantity", "qty"),
-      amount: col("amount", "total amount", "total", "price", "product price", "selling price"),
+      amount: col("payment price", "amount", "total amount", "total", "price", "product price", "selling price", "unit price"),
       status: col("vend status", "status", "order status"),
+      dispense: col("dispense status"),
+      paid: col("payment status"),
       comment: col("vend comment"),
       machine: col("machine name", "device name"),
       machineId: col("machine id", "machine code", "device id"),
-      pay: like(/payment (mode|method|type)|pay mode|mode of payment|^mode$/),
+      pay: like(/payment (mode|method|type|gateway)|pay mode|mode of payment|^mode$/),
     };
     if (at.date < 0 || at.product < 0 || at.machineId < 0) continue;
     for (let index = headerAt + 1; index < grid.length; index += 1) {
       const row = grid[index];
-      if (!row) continue;
+      if (!row || row.length < 2) continue;
       const out = {};
-      for (const [key, column] of Object.entries(at)) out[key] = column >= 0 ? row[column]?.v : undefined;
+      for (const [key, column] of Object.entries(at)) out[key] = column >= 0 ? clean(row[column]) : undefined;
       rows.push(out);
     }
   }
@@ -394,8 +427,10 @@ function whenOf(date, time) {
   return { day, hour: hour == null || hour > 23 ? 0 : hour };
 }
 
-export async function importNutanixReport({ base64, fileName, by }) {
-  const buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
+export async function importNutanixReport({ base64, fileName, by, gzip }) {
+  let buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
+  // Big CSVs come compressed from the browser.
+  if (gzip || (buffer[0] === 0x1f && buffer[1] === 0x8b)) buffer = zlib.gunzipSync(buffer);
   // PDF: the Sales By Machine report.
   if (buffer.subarray(0, 5).toString() === "%PDF-") {
     let pages;
@@ -410,21 +445,23 @@ export async function importNutanixReport({ base64, fileName, by }) {
     }
     throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine or Sales By Product)."), { expose: true });
   }
+  // A big CSV is the Transactions Log: read it as text (the report readers below need a workbook).
+  const head = buffer.subarray(0, 4000).toString("utf8").toLowerCase();
+  if (/dispense status|order id/.test(head) && !(buffer[0] === 0x50 && buffer[1] === 0x4b)) return importTransactions({ buffer, fileName, by });
   const workbook = XLSX.read(buffer, { type: "buffer", cellDates: false });
   const sheet = salesByMachineFromSheet(workbook);
   if (sheet?.rows.length) return importSalesByMachine({ ...sheet, fileName, by });
   const productSheet = salesByProductFromSheet(workbook);
   if (productSheet?.rows.length) return importSalesByProduct({ ...productSheet, fileName, by });
-  return importTransactions({ base64, fileName, by });
+  return importTransactions({ buffer, fileName, by });
 }
 
-async function importTransactions({ base64, fileName, by }) {
-  const rows = readRows(base64);
+async function importTransactions({ buffer, fileName, by }) {
+  const rows = readRows(buffer);
   if (!rows.length) throw new Error("This doesn't look like a Wendor transactions report (it needs Date, Machine ID and Product Name columns).");
   // A report of the whole organisation: keep only Nutanix's machines when it names them.
   const named = rows.some((row) => /nutanix/i.test(String(row.machine || "")));
   const groups = new Map();
-  const seen = new Set();
   const machines = new Map();
   const days = new Set();
   let skipped = 0;
@@ -437,13 +474,14 @@ async function importTransactions({ base64, fileName, by }) {
     if (!machineId || !product || !when) { skipped += 1; continue; }
     if (named && !/nutanix/i.test(String(row.machine || ""))) { skipped += 1; continue; }
     const status = `${row.status ?? ""} ${row.comment ?? ""}`;
+    if (row.paid != null && row.paid !== "" && !/success|paid|captured/i.test(String(row.paid))) { skipped += 1; continue; }
     if (/refund|cancel/i.test(status) && !/success/i.test(status)) { skipped += 1; continue; }
-    const ok = !/fail|not\s*started|^\s*started\s*$|error/i.test(status) || /vend_success|success/i.test(String(row.comment ?? ""));
+    // "Dispense Status": yes / yes(timeout) = given out; no = failed vend.
+    const ok = row.dispense != null && row.dispense !== ""
+      ? /^yes/i.test(String(row.dispense).trim())
+      : !/fail|not\s*started|^\s*started\s*$|error/i.test(status) || /vend_success|success/i.test(String(row.comment ?? ""));
     const order = String(row.order ?? "").trim();
-    // The same line twice in a file counts once.
-    const line = order ? `${order}#${machineId}#${product}#${row.amount}` : null;
-    if (line && seen.has(line)) continue;
-    if (line) seen.add(line);
+    // Every row is one item: two of the same thing in one order come as two rows.
     const pay = /cash/i.test(String(row.pay ?? "")) && !/cashless|non[\s-]?cash/i.test(String(row.pay ?? "")) ? "cash" : "cashless";
     const qty = Math.max(1, Math.round(Number(row.qty) || 1));
     const amount = Number(String(row.amount ?? "").replace(/[₹,\s]/g, "")) || 0;
@@ -517,7 +555,6 @@ async function overview({ from, to }) {
   const { rows: machineRows } = await db.query("SELECT machine_id, name, kind, location, supervisor, category, last_day::text FROM nutanix_machines ORDER BY name");
   const machineInfo = new Map(machineRows.map((m) => [m.machine_id, m]));
   const machineKind = (id) => machineInfo.get(id)?.kind || kindOfMachine(machineInfo.get(id)?.name);
-  const kindOf = (machineId, product) => { const k = machineKind(machineId); return k && k !== "combo" ? k : kindOfProduct(product); };
   const nameOf = (machineId) => machineInfo.get(machineId)?.name || machineId;
 
   const { rows: productKindRows } = await db.query("SELECT product_key, kind FROM nutanix_product_kinds");
@@ -604,7 +641,8 @@ async function overview({ from, to }) {
   const kinds = { beverage: { sales: 0, units: 0, products: 0 }, snack: { sales: 0, units: 0, products: 0 }, combo: { sales: 0, units: 0, products: 0 } };
   for (const r of byProduct) {
     const pkey = productKey(r.product);
-    const kind = productKindSet.get(pkey) || kindOf(r.machine_id, r.product);
+    // Machines sell a mix: a product is a beverage or snack by its own name.
+    const kind = productKindSet.get(pkey) || kindOfProduct(r.product);
     const key = `${kind}|${pkey}`;
     const p = products.get(key) || { key: pkey, name: r.product, kind, kind_set: productKindSet.has(pkey), units: 0, sales: 0, cash: 0, cashless: 0 };
     p.units += r.qty; p.sales += r.amount;
@@ -744,7 +782,7 @@ export function registerNutanixRoutes(app, { auth }) {
 
   app.post("/nutanix/upload", auth, guard, handle("NUTANIX UPLOAD", async (req, res) => {
     try {
-      const result = await importNutanixReport({ base64: req.body?.file?.data, fileName: req.body?.file?.name, by: req.user?.name || req.user?.username });
+      const result = await importNutanixReport({ base64: req.body?.file?.data, fileName: req.body?.file?.name, gzip: req.body?.file?.gzip, by: req.user?.name || req.user?.username });
       res.locals.activity = { section: "Nutanix", action: `Uploaded Nutanix ${result.report === "sales_by_product" ? "sales by product" : result.report === "sales_by_machine" ? "sales by machine" : "sales"} ${result.day_from} to ${result.day_to} (${result.sold} items sold)` };
       res.json(result);
     } catch (err) {
