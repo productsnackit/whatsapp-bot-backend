@@ -17,6 +17,7 @@
     never the history. "Make a new link" in the dashboard stops the old one.
 ========================================================= */
 import crypto from "crypto";
+import XLSX from "xlsx";
 import cloudinary from "./cloudinary.js";
 import { hasPage } from "./accessControl.js";
 import { destroyFiles } from "./imageRetention.js";
@@ -193,6 +194,110 @@ export async function cleanGatePhotos() {
   }
 }
 
+/* ----- The whole register as one Excel file (a sheet per category + a summary) ----- */
+const istDate = (at) => (at ? istDay(at) : "");
+const istTime = (at) => (at ? new Date(at).toLocaleTimeString("en-IN", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false }) : "");
+const KIND = { visitor: "Visitor", vendor: "Vendor", samples: "Samples", delivery: "Delivery person" };
+const ASSET = { machine: "Machine", device: "Device", sim: "SIM", part: "Machine part", other: "Other" };
+const ROLE = { helper: "Helper", security: "Security" };
+const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
+
+function sheetOf(rows) {
+  const ws = XLSX.utils.aoa_to_sheet(rows);
+  const widths = (rows[0] || []).map((_, c) => Math.min(48, Math.max(8, ...rows.slice(0, 500).map((r) => String(r[c] ?? "").length + 2))));
+  ws["!cols"] = widths.map((wch) => ({ wch }));
+  if (rows.length > 1) ws["!autofilter"] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: rows.length - 1, c: rows[0].length - 1 } }) };
+  return ws;
+}
+
+export async function gateWorkbook(from, to) {
+  const span = [TZ, from, to];
+  const [att, vis, stock, assets, staff] = await Promise.all([
+    db.query(`SELECT a.*, s.role AS dept FROM gate_attendance a LEFT JOIN gate_staff s ON s.id = a.staff_id
+               WHERE (a.at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY a.at`, span),
+    db.query("SELECT * FROM gate_visitors WHERE (in_at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY in_at", span),
+    db.query("SELECT * FROM gate_stock WHERE (at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY at", span),
+    db.query("SELECT * FROM gate_machines WHERE (at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY at", span),
+    db.query("SELECT * FROM gate_staff ORDER BY active DESC, LOWER(name)"),
+  ]);
+  const wb = XLSX.utils.book_new();
+
+  // Attendance, day by day: employees with hours; helpers and security counted per day.
+  const days = new Map();
+  for (const m of att.rows) {
+    const day = istDate(m.at);
+    const who = m.staff_id ? `s${m.staff_id}` : `r${m.role}`;
+    const key = `${day}|${who}`;
+    if (!days.has(key)) days.set(key, { day, name: m.staff_id ? m.name : ROLE[m.role] || m.role, type: m.staff_id ? "Employee" : ROLE[m.role] || "", dept: m.dept || "", marks: [] });
+    days.get(key).marks.push(m);
+  }
+  const dayRows = [...days.values()].map((d) => {
+    const ins = d.marks.filter((m) => m.kind === "in");
+    const outs = d.marks.filter((m) => m.kind === "out");
+    let ms = 0; let open = null;
+    if (d.type === "Employee") for (const m of d.marks) { if (m.kind === "in") open = open || new Date(m.at).getTime(); else if (open) { ms += new Date(m.at).getTime() - open; open = null; } }
+    return [d.day, d.name, d.type, d.dept, istTime(ins[0]?.at), outs.length ? istTime(outs[outs.length - 1].at) : (d.type === "Employee" ? "No OUT" : ""),
+      d.type === "Employee" ? round2(ms / 3600000) : "", ins.length, outs.length];
+  }).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+
+  const empHours = dayRows.filter((r) => r[2] === "Employee").reduce((t, r) => t + (Number(r[6]) || 0), 0);
+  const empDays = dayRows.filter((r) => r[2] === "Employee").length;
+  const goods = (category, direction, sub) => stock.rows.filter((r) => (r.category || "stock") === category && r.direction === direction && (!sub || r.sub === sub));
+  const sumOf = (list) => [list.length, list.reduce((t, r) => t + (r.cases || 0), 0), round2(list.reduce((t, r) => t + Number(r.amount || 0), 0))];
+
+  const summary = [
+    ["Snackit · Gate Register"], [`From ${from} to ${to}`], [`Made on ${istDate(new Date())} at ${istTime(new Date())} (India time)`], [],
+    ["Category", "What", "Entries", "Cases", "Amount (₹)"],
+    ["Attendance", "Employee days present", empDays, "", ""],
+    ["Attendance", "Employee hours (total)", round2(empHours), "", ""],
+    ["Attendance", "Helpers IN", att.rows.filter((m) => m.role === "helper" && m.kind === "in").length, "", ""],
+    ["Attendance", "Security IN", att.rows.filter((m) => m.role === "security" && m.kind === "in").length, "", ""],
+    ...Object.entries(KIND).map(([k, l]) => ["Visitors", l, vis.rows.filter((v) => (v.kind || "visitor") === k).length, "", ""]),
+    ["Visitors", "All visitors", vis.rows.length, "", ""],
+    ["Stock", "Inward", ...sumOf(goods("stock", "in"))],
+    ["Stock", "Outward", ...sumOf(goods("stock", "out"))],
+    ["Returns", "Inward", ...sumOf(goods("return", "in"))],
+    ["Returns", "Outward · Regular stock", ...sumOf(goods("return", "out", "regular"))],
+    ["Returns", "Outward · Expired", ...sumOf(goods("return", "out", "expired"))],
+    ...Object.entries(ASSET).flatMap(([k, l]) => ["in", "out"].map((dir) => ["Assets", `${l} · ${dir === "in" ? "Inward" : "Outward"}`, assets.rows.filter((a) => (a.asset_type || "machine") === k && a.direction === dir).length, "", ""])),
+  ];
+  const ws = XLSX.utils.aoa_to_sheet(summary);
+  ws["!cols"] = [{ wch: 14 }, { wch: 30 }, { wch: 10 }, { wch: 10 }, { wch: 14 }];
+  XLSX.utils.book_append_sheet(wb, ws, "Summary");
+
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Name", "Type", "Department", "First IN", "Last OUT", "Hours", "IN marks", "OUT marks"], ...dayRows]), "Attendance by day");
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "Name", "Type", "Department", "IN / OUT", "Selfie"],
+    ...att.rows.map((m) => [istDate(m.at), istTime(m.at), m.staff_id ? m.name : ROLE[m.role] || m.name, m.staff_id ? "Employee" : ROLE[m.role] || "", m.dept || "", m.kind.toUpperCase(), m.photo || ""])]), "Attendance marks");
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "In", "Out", "Minutes inside", "Type", "Name", "Mobile", "Email", "Company", "Purpose", "Host", "People", "Vehicle", "Photo"],
+    ...vis.rows.map((v) => [istDate(v.in_at), istTime(v.in_at), v.out_at ? istTime(v.out_at) : "Inside", v.out_at ? Math.round((new Date(v.out_at) - new Date(v.in_at)) / 60000) : "",
+      KIND[v.kind || "visitor"], v.name, v.phone || "", v.email || "", v.company || "", v.purpose || "", v.meet || "", v.people || 1, v.vehicle || "", v.photo || ""])]), "Visitors");
+  const goodsRows = (category) => [["Date", "Time", "In / Out", ...(category === "return" ? ["Regular / Expired"] : []), "Distributor / company", "Cases", "Amount (₹)", "Delivery person", "Mobile", "Invoice / DC", "Vehicle", "Handled by", "Notes", "Photos"],
+    ...stock.rows.filter((r) => (r.category || "stock") === category).map((r) => [istDate(r.at), istTime(r.at), r.direction === "in" ? "Inward" : "Outward",
+      ...(category === "return" ? [r.sub === "expired" ? "Expired" : r.sub === "regular" ? "Regular stock" : ""] : []), r.party || "", r.cases ?? "", r.amount != null ? Number(r.amount) : "",
+      r.driver || "", r.driver_phone || "", r.doc_no || "", r.vehicle || "", r.staff || "", r.notes || "", (r.photos || []).join(" ")])];
+  XLSX.utils.book_append_sheet(wb, sheetOf(goodsRows("stock")), "Stock");
+  XLSX.utils.book_append_sheet(wb, sheetOf(goodsRows("return")), "Returns");
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "In / Out", "Asset", "Brand", "Device fitted", "Device / name", "Serial", "Vendor device ID", "Connection", "SIM number", "Company / location", "Brought / taken by", "Mobile", "Handled by", "Notes", "Photos"],
+    ...assets.rows.map((a) => [istDate(a.at), istTime(a.at), a.direction === "in" ? "Inward" : "Outward", ASSET[a.asset_type || "machine"], a.brand || "",
+      a.has_device == null ? "" : a.has_device ? "Yes" : "No", a.device_name || a.vendor || "", a.serial || "", a.vendor_device_id || "",
+      a.connectivity === "sim" ? "SIM" : a.connectivity === "wifi" ? "Wi-Fi" : "", a.sim_number || "", a.company || "", a.person || "", a.person_phone || "", a.staff || "", a.notes || "", (a.photos || []).join(" ")])]), "Assets");
+
+  // Distributors / companies: stock and returns per party.
+  const parties = new Map();
+  for (const r of stock.rows) {
+    const p = parties.get(r.party) || { party: r.party, v: Array(12).fill(0) };
+    const base = ((r.category || "stock") === "return" ? 6 : 0) + (r.direction === "out" ? 3 : 0);
+    p.v[base] += 1; p.v[base + 1] += r.cases || 0; p.v[base + 2] += Number(r.amount || 0);
+    parties.set(r.party, p);
+  }
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Distributor / company", "Stock in · entries", "Stock in · cases", "Stock in · ₹", "Stock out · entries", "Stock out · cases", "Stock out · ₹",
+    "Returns in · entries", "Returns in · cases", "Returns in · ₹", "Returns out · entries", "Returns out · cases", "Returns out · ₹"],
+    ...[...parties.values()].sort((a, b) => (b.v[2] + b.v[5]) - (a.v[2] + a.v[5])).map((p) => [p.party, ...p.v.map(round2)])]), "Distributors");
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Name", "Department", "Phone", "From", "On the tablet"],
+    ...staff.rows.map((x) => [x.name, x.role || "", x.phone || "", x.employee_id ? "Employees & access" : "Added in Gate Register", x.active ? "Yes" : "Hidden"])]), "Staff");
+  return XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+}
+
 export function registerGateRoutes(app, { auth }) {
   const guard = (req, res, next) => (hasPage(req.user, "gate") ? next() : res.status(403).json({ error: "No access to the Gate register" }));
   const who = (req) => req.user?.name || req.user?.username || null;
@@ -253,6 +358,15 @@ export function registerGateRoutes(app, { auth }) {
     const key = await newTabletKey();
     res.locals.activity = { section: "Gate register", action: "Made a new tablet link (the old one stopped working)" };
     res.json({ key });
+  }));
+
+  app.get("/gate/export", auth, guard, handle("GATE EXPORT", async (req, res) => {
+    const { from, to } = rangeOf(req.query);
+    const file = await gateWorkbook(from, to);
+    res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+    res.setHeader("Content-Disposition", `attachment; filename="Snackit_Gate_Register_${from}_to_${to}.xlsx"`);
+    res.locals.activity = { section: "Gate register", action: `Downloaded the gate register Excel (${from} to ${to})` };
+    res.send(file);
   }));
 
   /* ----- Kiosk mode: a PIN made on the tablet; only that PIN (or the dashboard) ends it ----- */
