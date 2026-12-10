@@ -3,9 +3,10 @@
     Three registers, each with a photo:
       - Attendance: staff tap their name (staff list kept in the dashboard), take a selfie,
         and are marked IN or OUT (the opposite of their last mark today).
-      - Visitors: check-in with a photo; checked out from the "inside now" list.
-      - Stock inward / outward: a register only (party, vehicle, document, items, who handled
-        it, photos of goods / invoice). It does not change Live Stock.
+      - Visitors (visitor / vendor / delivery person): check-in with a photo; a returning phone
+        number fills in the name; checked out from the "inside now" list.
+      - Stock inward / outward: a register only (distributor / company, delivery person and
+        mobile, cases, amount, invoice, photos of goods / invoice). It does not change Live Stock.
     Photos go to Cloudinary (snackit/gate) and are deleted after 90 days
     (GATE_PHOTO_DAYS); the entries themselves are kept.
     No login on the tablet: it opens a private link (/?gate=<key>) copied from the dashboard;
@@ -68,6 +69,11 @@ export async function ensureGateRegister(database) {
       photo_deleted_at TIMESTAMPTZ, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), by TEXT
     );
     CREATE INDEX IF NOT EXISTS gate_stock_at ON gate_stock (at);
+    ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
+    CREATE INDEX IF NOT EXISTS gate_visitors_phone ON gate_visitors (phone);
+    ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS driver_phone TEXT;
+    ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS cases INTEGER;
+    ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS amount NUMERIC(14, 2);
   `);
 }
 
@@ -151,10 +157,12 @@ export function registerGateRoutes(app, { auth }) {
   // The tablet's home: who is in, visitors inside, stock entries today.
   app.get("/gate/today", tablet, handle("GATE TODAY", async (req, res) => {
     const today = istDay();
-    const [staff, visitors, stock] = await Promise.all([
+    const [staff, visitors, stock, parties] = await Promise.all([
       staffWithToday(),
-      db.query("SELECT id, name, phone, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
+      db.query("SELECT id, kind, name, phone, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
       db.query("SELECT direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1", [TZ, today]),
+      // Distributors / companies used before, to pick from instead of typing.
+      db.query("SELECT party, MAX(at) AS last FROM gate_stock WHERE party IS NOT NULL AND at > NOW() - INTERVAL '180 days' GROUP BY party ORDER BY last DESC LIMIT 80"),
     ]);
     // The tablet doesn't need phone numbers.
     const active = staff.filter((s) => s.active).map(({ phone, ...s }) => (req.user?.tablet ? s : { ...s, phone }));
@@ -166,6 +174,7 @@ export function registerGateRoutes(app, { auth }) {
       visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, ...v }) => v) : visitors.rows,
       stock_in: stock.rows.find((r) => r.direction === "in")?.n || 0,
       stock_out: stock.rows.find((r) => r.direction === "out")?.n || 0,
+      parties: parties.rows.map((r) => r.party),
     });
   }));
 
@@ -227,18 +236,26 @@ export function registerGateRoutes(app, { auth }) {
   }));
 
   /* ----- Visitors ----- */
+  // A returning visitor: the last visit with this phone number fills in name, company and type.
+  app.get("/gate/visitors/known", tablet, handle("GATE VISITOR KNOWN", async (req, res) => {
+    const phone = String(req.query.phone || "").replace(/\D/g, "").slice(-10);
+    if (phone.length !== 10) return res.json(null);
+    const { rows } = await db.query("SELECT kind, name, company, meet, vehicle FROM gate_visitors WHERE phone = $1 ORDER BY in_at DESC LIMIT 1", [phone]);
+    res.json(rows[0] || null);
+  }));
   app.post("/gate/visitors", tablet, handle("GATE VISITOR", async (req, res) => {
     const b = req.body || {};
+    const kind = ["visitor", "vendor", "delivery"].includes(b.kind) ? b.kind : "visitor";
     const name = text(b.name, 80);
     const phone = String(b.phone || "").replace(/\D/g, "").slice(-10);
     if (!name) throw fail("Visitor's name is needed.");
     if (phone.length !== 10) throw fail("Enter the visitor's 10-digit phone number.");
     const photo = await savePhoto(b.photo, "visitors");
     const { rows } = await db.query(
-      `INSERT INTO gate_visitors (name, phone, company, purpose, meet, people, vehicle, notes, photo, by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
+      `INSERT INTO gate_visitors (name, phone, company, purpose, meet, people, vehicle, notes, photo, by, kind)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
       [name, phone, text(b.company, 120) || null, text(b.purpose, 80) || null, text(b.meet, 80) || null,
-        Math.min(50, Math.max(1, Math.round(Number(b.people) || 1))), text(b.vehicle, 20).toUpperCase() || null, text(b.notes, 300) || null, photo, who(req)]
+        Math.min(50, Math.max(1, Math.round(Number(b.people) || 1))), text(b.vehicle, 20).toUpperCase() || null, text(b.notes, 300) || null, photo, who(req), kind]
     );
     res.json(rows[0]);
   }));
@@ -265,17 +282,25 @@ export function registerGateRoutes(app, { auth }) {
       .map((i) => ({ item: text(i?.item, 120), qty: Math.max(0, Number(i?.qty) || 0), unit: text(i?.unit, 20) || "pcs" }))
       .filter((i) => i.item && i.qty > 0)
       .slice(0, 60);
-    if (!party) throw fail(direction === "in" ? "Who is it from? (supplier / party)" : "Where is it going? (party / location)");
-    if (!items.length) throw fail("Add at least one item with its quantity.");
+    const driver = text(b.driver, 80);
+    const driverPhone = String(b.driver_phone || "").replace(/\D/g, "").slice(-10);
+    const cases = Math.round(Number(b.cases) || 0);
+    const amount = b.amount === "" || b.amount == null ? null : Math.round(Number(String(b.amount).replace(/[^\d.]/g, "")) * 100) / 100;
+    if (!party) throw fail(direction === "in" ? "Which distributor / company is it from?" : "Which distributor / company is it going to?");
+    if (!driver) throw fail("Enter the delivery person's name.");
+    if (driverPhone.length !== 10) throw fail("Enter the delivery person's 10-digit mobile number.");
+    if (!(cases > 0) && !items.length) throw fail("How many cases?");
+    if (amount != null && !(amount >= 0)) throw fail("Enter the amount in rupees.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
     if (!shots.length) throw fail("Please take a photo of the goods.");
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `stock-${direction}`));
     const { rows } = await db.query(
-      `INSERT INTO gate_stock (direction, party, vehicle, driver, doc_no, items, staff, notes, photos, by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING *`,
-      [direction, party, text(b.vehicle, 20).toUpperCase() || null, text(b.driver, 80) || null, text(b.doc_no, 60) || null,
-        JSON.stringify(items), text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req)]
+      `INSERT INTO gate_stock (direction, party, vehicle, driver, doc_no, items, staff, notes, photos, by, driver_phone, cases, amount)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+      [direction, party, text(b.vehicle, 20).toUpperCase() || null, driver, text(b.doc_no, 60) || null,
+        JSON.stringify(items), text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req),
+        driverPhone, cases > 0 ? cases : null, amount]
     );
     res.json(rows[0]);
   }));
