@@ -69,6 +69,8 @@ export async function ensureGateRegister(database) {
       photo_deleted_at TIMESTAMPTZ, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), by TEXT
     );
     CREATE INDEX IF NOT EXISTS gate_stock_at ON gate_stock (at);
+    ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
+    CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
     ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
     CREATE INDEX IF NOT EXISTS gate_visitors_phone ON gate_visitors (phone);
     ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS driver_phone TEXT;
@@ -98,10 +100,39 @@ function rangeOf(query) {
 }
 
 // Each staff member with today's marks (to show IN / OUT on the tablet).
+/* The dashboard's employees (Employees & access) are on the attendance list by themselves:
+   new employees are added, name / department / phone follow the dashboard, and someone removed
+   from the dashboard is hidden. Hiding an employee here (Staff tab) stays as chosen. People who
+   aren't dashboard employees (security, loaders…) can still be added by hand. */
+let lastSync = 0;
+export async function syncEmployees(force = false) {
+  if (!db || (!force && Date.now() - lastSync < 60000)) return;
+  lastSync = Date.now();
+  const people = (global.internalUsers || []).filter((u) => u && u.id != null && String(u.name || "").trim());
+  const { rows } = await db.query("SELECT id, name, employee_id FROM gate_staff");
+  const byEmployee = new Map(rows.filter((r) => r.employee_id).map((r) => [r.employee_id, r]));
+  const byName = new Map(rows.filter((r) => !r.employee_id).map((r) => [r.name.trim().toLowerCase(), r]));
+  for (const u of people) {
+    const employeeId = String(u.id);
+    const name = String(u.name).trim().slice(0, 80);
+    const role = String(u.department || u.role || "").trim().slice(0, 80) || null;
+    const phone = String(u.phone || "").replace(/\D/g, "").slice(-10) || null;
+    const linked = byEmployee.get(employeeId) || byName.get(name.toLowerCase());
+    if (linked) {
+      await db.query("UPDATE gate_staff SET employee_id = $2, name = $3, role = $4, phone = COALESCE($5, phone) WHERE id = $1", [linked.id, employeeId, name, role, phone]);
+    } else {
+      await db.query("INSERT INTO gate_staff (name, role, phone, employee_id) VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING", [name, role, phone, employeeId]);
+    }
+  }
+  const current = people.map((u) => String(u.id));
+  await db.query("UPDATE gate_staff SET active = FALSE WHERE employee_id IS NOT NULL AND NOT (employee_id = ANY($1::text[]))", [current]);
+}
+
 async function staffWithToday() {
+  await syncEmployees().catch((err) => console.error("GATE EMPLOYEE SYNC:", err.message));
   const today = istDay();
   const { rows } = await db.query(
-    `SELECT s.id, s.name, s.role, s.phone, s.active,
+    `SELECT s.id, s.name, s.role, s.phone, s.active, (s.employee_id IS NOT NULL) AS employee,
             (SELECT json_build_object('kind', a.kind, 'at', a.at) FROM gate_attendance a
               WHERE a.staff_id = s.id AND (a.at AT TIME ZONE $1)::date = $2::date ORDER BY a.at DESC LIMIT 1) AS last,
             (SELECT MIN(a.at) FROM gate_attendance a WHERE a.staff_id = s.id AND a.kind = 'in' AND (a.at AT TIME ZONE $1)::date = $2::date) AS first_in
