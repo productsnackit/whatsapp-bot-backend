@@ -5,6 +5,8 @@
         and are marked IN or OUT (the opposite of their last mark today).
       - Visitors (visitor / vendor / delivery person): check-in with a photo; a returning phone
         number fills in the name; checked out from the "inside now" list.
+      - Returns inward / outward (outward: regular stock or expired) — same form as stock.
+      - Machines inward / outward: serial, vendor device ID, vendor, SIM / Wi-Fi, company, photo.
       - Stock inward / outward: a register only (distributor / company, delivery person and
         mobile, cases, amount, invoice, photos of goods / invoice). It does not change Live Stock.
     Photos go to Cloudinary (snackit/gate) and are deleted after 90 days
@@ -77,6 +79,17 @@ export async function ensureGateRegister(database) {
       photo_deleted_at TIMESTAMPTZ, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), by TEXT
     );
     CREATE INDEX IF NOT EXISTS gate_stock_at ON gate_stock (at);
+    ALTER TABLE gate_attendance ALTER COLUMN staff_id DROP NOT NULL;
+    ALTER TABLE gate_attendance ADD COLUMN IF NOT EXISTS role TEXT;
+    ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS email TEXT;
+    ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS category TEXT NOT NULL DEFAULT 'stock';
+    ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS sub TEXT;
+    CREATE TABLE IF NOT EXISTS gate_machines (
+      id SERIAL PRIMARY KEY, direction TEXT NOT NULL, serial TEXT NOT NULL, vendor_device_id TEXT, vendor TEXT,
+      connectivity TEXT, sim_number TEXT, company TEXT, person TEXT, person_phone TEXT, staff TEXT, notes TEXT,
+      photos JSONB NOT NULL DEFAULT '[]', photo_deleted_at TIMESTAMPTZ, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), by TEXT
+    );
+    CREATE INDEX IF NOT EXISTS gate_machines_at ON gate_machines (at);
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
     ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
@@ -155,17 +168,19 @@ export async function cleanGatePhotos() {
   if (!db) return;
   try {
     const old = `NOW() - INTERVAL '${PHOTO_DAYS} days'`;
-    const [att, vis, stock] = await Promise.all([
+    const [att, vis, stock, machines] = await Promise.all([
       db.query(`SELECT id, photo FROM gate_attendance WHERE photo IS NOT NULL AND photo_deleted_at IS NULL AND at < ${old} LIMIT 300`),
       db.query(`SELECT id, photo FROM gate_visitors WHERE photo IS NOT NULL AND photo_deleted_at IS NULL AND in_at < ${old} LIMIT 300`),
       db.query(`SELECT id, photos FROM gate_stock WHERE jsonb_array_length(photos) > 0 AND photo_deleted_at IS NULL AND at < ${old} LIMIT 300`),
+      db.query(`SELECT id, photos FROM gate_machines WHERE jsonb_array_length(photos) > 0 AND photo_deleted_at IS NULL AND at < ${old} LIMIT 300`),
     ]);
-    const urls = [...att.rows.map((r) => r.photo), ...vis.rows.map((r) => r.photo), ...stock.rows.flatMap((r) => r.photos || [])];
+    const urls = [...att.rows.map((r) => r.photo), ...vis.rows.map((r) => r.photo), ...stock.rows.flatMap((r) => r.photos || []), ...machines.rows.flatMap((r) => r.photos || [])];
     if (!urls.length) return;
     await destroyFiles(urls);
     await db.query("UPDATE gate_attendance SET photo = NULL, photo_deleted_at = NOW() WHERE id = ANY($1)", [att.rows.map((r) => r.id)]);
     await db.query("UPDATE gate_visitors SET photo = NULL, photo_deleted_at = NOW() WHERE id = ANY($1)", [vis.rows.map((r) => r.id)]);
     await db.query("UPDATE gate_stock SET photos = '[]', photo_deleted_at = NOW() WHERE id = ANY($1)", [stock.rows.map((r) => r.id)]);
+    await db.query("UPDATE gate_machines SET photos = '[]', photo_deleted_at = NOW() WHERE id = ANY($1)", [machines.rows.map((r) => r.id)]);
     console.log(`🧹 Gate register: ${urls.length} photo(s) older than ${PHOTO_DAYS} days deleted`);
   } catch (err) {
     console.log("GATE PHOTO CLEAN-UP ERROR:", err.message);
@@ -196,23 +211,37 @@ export function registerGateRoutes(app, { auth }) {
   // The tablet's home: who is in, visitors inside, stock entries today.
   app.get("/gate/today", tablet, handle("GATE TODAY", async (req, res) => {
     const today = istDay();
-    const [staff, visitors, stock, parties] = await Promise.all([
+    const [staff, visitors, stock, parties, machines, vendors, others] = await Promise.all([
       staffWithToday(),
-      db.query("SELECT id, kind, name, phone, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
-      db.query("SELECT direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1", [TZ, today]),
+      db.query("SELECT id, kind, name, phone, email, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
+      db.query("SELECT category, direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1, 2", [TZ, today]),
       // Distributors / companies used before, to pick from instead of typing.
       db.query("SELECT party, MAX(at) AS last FROM gate_stock WHERE party IS NOT NULL AND at > NOW() - INTERVAL '180 days' GROUP BY party ORDER BY last DESC LIMIT 80"),
+      db.query("SELECT direction, COUNT(*)::int AS n FROM gate_machines WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1", [TZ, today]),
+      db.query("SELECT vendor, MAX(at) AS last FROM gate_machines WHERE vendor IS NOT NULL GROUP BY vendor ORDER BY last DESC LIMIT 40"),
+      // Helpers and security: who is inside now (their last mark today is IN).
+      db.query(
+        `SELECT DISTINCT ON (role, LOWER(name)) role, name, kind FROM gate_attendance
+          WHERE role IS NOT NULL AND (at AT TIME ZONE $1)::date = $2::date ORDER BY role, LOWER(name), at DESC`,
+        [TZ, today]
+      ),
     ]);
+    const count = (category, direction) => stock.rows.find((r) => r.category === category && r.direction === direction)?.n || 0;
     // The tablet doesn't need phone numbers.
     const active = staff.filter((s) => s.active).map(({ phone, ...s }) => (req.user?.tablet ? s : { ...s, phone }));
     res.json({
       today,
       staff: active,
-      present: active.filter((s) => s.last?.kind === "in").length,
-      came: active.filter((s) => s.first_in).length,
-      visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, ...v }) => v) : visitors.rows,
-      stock_in: stock.rows.find((r) => r.direction === "in")?.n || 0,
-      stock_out: stock.rows.find((r) => r.direction === "out")?.n || 0,
+      present: active.filter((s) => s.last?.kind === "in").length + others.rows.filter((r) => r.kind === "in").length,
+      came: active.filter((s) => s.first_in).length + others.rows.length,
+      visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, email, ...v }) => v) : visitors.rows,
+      stock_in: count("stock", "in"),
+      stock_out: count("stock", "out"),
+      return_in: count("return", "in"),
+      return_out: count("return", "out"),
+      machine_in: machines.rows.find((r) => r.direction === "in")?.n || 0,
+      machine_out: machines.rows.find((r) => r.direction === "out")?.n || 0,
+      vendors: vendors.rows.map((r) => r.vendor),
       kiosk_pin: Boolean(await getKioskPin()),
       parties: parties.rows.map((r) => r.party),
     });
@@ -276,6 +305,24 @@ export function registerGateRoutes(app, { auth }) {
 
   /* ----- Attendance ----- */
   app.post("/gate/attendance", tablet, handle("GATE ATTENDANCE", async (req, res) => {
+    // Helpers and security: no fixed list, they write their name and a selfie is needed.
+    const role = ["helper", "security"].includes(req.body?.role) ? req.body.role : null;
+    if (role) {
+      const name = text(req.body?.name, 80);
+      if (name.length < 2) throw fail("Write your name.");
+      const { rows: lastRows } = await db.query(
+        "SELECT kind, at FROM gate_attendance WHERE role = $1 AND LOWER(name) = LOWER($2) AND (at AT TIME ZONE $3)::date = $4::date ORDER BY at DESC LIMIT 1",
+        [role, name, TZ, istDay()]
+      );
+      const kind = lastRows[0]?.kind === "in" ? "out" : "in";
+      if (lastRows[0] && Date.now() - new Date(lastRows[0].at).getTime() < 60 * 1000) throw fail(`Already marked ${lastRows[0].kind.toUpperCase()} just now.`);
+      const photo = await savePhoto(req.body?.photo, "attendance");
+      const { rows } = await db.query(
+        "INSERT INTO gate_attendance (staff_id, name, kind, photo, by, role) VALUES (NULL, $1, $2, $3, $4, $5) RETURNING *",
+        [name, kind, photo, who(req), role]
+      );
+      return res.json(rows[0]);
+    }
     const { rows: staffRows } = await db.query("SELECT id, name FROM gate_staff WHERE id = $1 AND active", [req.body?.staff_id]);
     if (!staffRows.length) throw fail("Pick your name from the list.");
     const staff = staffRows[0];
@@ -287,7 +334,8 @@ export function registerGateRoutes(app, { auth }) {
     const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : lastRows[0]?.kind === "in" ? "out" : "in";
     // The same mark twice within 2 minutes (a double tap) counts once.
     if (lastRows[0] && lastRows[0].kind === kind && Date.now() - new Date(lastRows[0].at).getTime() < 2 * 60 * 1000) throw fail(`Already marked ${kind.toUpperCase()} just now.`);
-    const photo = await savePhoto(req.body?.photo, "attendance");
+    // Employees: no selfie (a photo is kept only if one is sent).
+    const photo = req.body?.photo ? await savePhoto(req.body.photo, "attendance") : null;
     const { rows } = await db.query(
       "INSERT INTO gate_attendance (staff_id, name, kind, photo, by) VALUES ($1, $2, $3, $4, $5) RETURNING *",
       [staff.id, staff.name, kind, photo, who(req)]
@@ -297,7 +345,7 @@ export function registerGateRoutes(app, { auth }) {
   app.get("/gate/attendance", auth, guard, handle("GATE ATTENDANCE LIST", async (req, res) => {
     const { from, to } = rangeOf(req.query);
     const { rows } = await db.query(
-      `SELECT id, staff_id, name, kind, at, (at AT TIME ZONE $1)::date::text AS day, photo FROM gate_attendance
+      `SELECT id, staff_id, role, name, kind, at, (at AT TIME ZONE $1)::date::text AS day, photo FROM gate_attendance
        WHERE (at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY at`,
       [TZ, from, to]
     );
@@ -314,17 +362,24 @@ export function registerGateRoutes(app, { auth }) {
   }));
   app.post("/gate/visitors", tablet, handle("GATE VISITOR", async (req, res) => {
     const b = req.body || {};
-    const kind = ["visitor", "vendor", "delivery"].includes(b.kind) ? b.kind : "visitor";
+    const kind = ["visitor", "vendor", "delivery", "samples"].includes(b.kind) ? b.kind : "visitor";
     const name = text(b.name, 80);
     const phone = String(b.phone || "").replace(/\D/g, "").slice(-10);
+    const email = text(b.email, 120).toLowerCase();
     if (!name) throw fail("Visitor's name is needed.");
-    if (phone.length !== 10) throw fail("Enter the visitor's 10-digit phone number.");
-    const photo = await savePhoto(b.photo, "visitors");
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw fail("The email address doesn't look right.");
+    if (kind === "samples") {
+      if (phone.length !== 10 && !email) throw fail("Enter a 10-digit mobile number or an email address.");
+      if (phone && phone.length !== 10) throw fail("Enter a 10-digit mobile number.");
+      if (!text(b.company, 120)) throw fail("Which company are the samples from?");
+    } else if (phone.length !== 10) throw fail("Enter the visitor's 10-digit phone number.");
+    // A photo for everyone except delivery people (optional for them).
+    const photo = kind === "delivery" && !b.photo ? null : await savePhoto(b.photo, "visitors");
     const { rows } = await db.query(
-      `INSERT INTO gate_visitors (name, phone, company, purpose, meet, people, vehicle, notes, photo, by, kind)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
-      [name, phone, text(b.company, 120) || null, text(b.purpose, 80) || null, text(b.meet, 80) || null,
-        Math.min(50, Math.max(1, Math.round(Number(b.people) || 1))), text(b.vehicle, 20).toUpperCase() || null, text(b.notes, 300) || null, photo, who(req), kind]
+      `INSERT INTO gate_visitors (name, phone, company, purpose, meet, people, vehicle, notes, photo, by, kind, email)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      [name, phone || null, text(b.company, 120) || null, text(b.purpose, 80) || null, text(b.meet, 80) || null,
+        Math.min(50, Math.max(1, Math.round(Number(b.people) || 1))), text(b.vehicle, 20).toUpperCase() || null, text(b.notes, 300) || null, photo, who(req), kind, email || null]
     );
     res.json(rows[0]);
   }));
@@ -346,6 +401,9 @@ export function registerGateRoutes(app, { auth }) {
   app.post("/gate/stock", tablet, handle("GATE STOCK", async (req, res) => {
     const b = req.body || {};
     const direction = b.direction === "out" ? "out" : "in";
+    const category = b.category === "return" ? "return" : "stock";
+    const sub = category === "return" && direction === "out" ? (["regular", "expired"].includes(b.sub) ? b.sub : "") : null;
+    if (sub === "") throw fail("Choose Regular stock or Expired.");
     const party = text(b.party, 120);
     const items = (Array.isArray(b.items) ? b.items : [])
       .map((i) => ({ item: text(i?.item, 120), qty: Math.max(0, Number(i?.qty) || 0), unit: text(i?.unit, 20) || "pcs" }))
@@ -363,13 +421,13 @@ export function registerGateRoutes(app, { auth }) {
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
     if (!shots.length) throw fail("Please take a photo of the goods.");
     const photos = [];
-    for (const shot of shots) photos.push(await savePhoto(shot, `stock-${direction}`));
+    for (const shot of shots) photos.push(await savePhoto(shot, `${category}-${direction}`));
     const { rows } = await db.query(
-      `INSERT INTO gate_stock (direction, party, vehicle, driver, doc_no, items, staff, notes, photos, by, driver_phone, cases, amount)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+      `INSERT INTO gate_stock (direction, party, vehicle, driver, doc_no, items, staff, notes, photos, by, driver_phone, cases, amount, category, sub)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
       [direction, party, text(b.vehicle, 20).toUpperCase() || null, driver, text(b.doc_no, 60) || null,
         JSON.stringify(items), text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req),
-        driverPhone, cases > 0 ? cases : null, amount]
+        driverPhone, cases > 0 ? cases : null, amount, category, sub]
     );
     res.json(rows[0]);
   }));
@@ -378,7 +436,47 @@ export function registerGateRoutes(app, { auth }) {
     const params = [TZ, from, to];
     let where = "(at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date";
     if (["in", "out"].includes(req.query.direction)) { params.push(req.query.direction); where += ` AND direction = $${params.length}`; }
+    if (["stock", "return"].includes(req.query.category)) { params.push(req.query.category); where += ` AND category = $${params.length}`; }
     const { rows } = await db.query(`SELECT * FROM gate_stock WHERE ${where} ORDER BY at DESC LIMIT 2000`, params);
+    res.json({ from, to, entries: rows });
+  }));
+
+  /* ----- Machine inward / outward (vending machines coming in or going out) ----- */
+  app.post("/gate/machines", tablet, handle("GATE MACHINE", async (req, res) => {
+    const b = req.body || {};
+    const direction = b.direction === "out" ? "out" : "in";
+    const serial = text(b.serial, 80).toUpperCase();
+    const vendorDeviceId = text(b.vendor_device_id, 80);
+    const vendor = text(b.vendor, 80);
+    const connectivity = ["sim", "wifi"].includes(b.connectivity) ? b.connectivity : "";
+    const simNumber = text(b.sim_number, 40).replace(/\s+/g, "");
+    const company = text(b.company, 120);
+    const personPhone = String(b.person_phone || "").replace(/\D/g, "").slice(-10);
+    if (!serial) throw fail("Enter the device serial number.");
+    if (!vendorDeviceId) throw fail("Enter the vendor device ID.");
+    if (!vendor) throw fail("Which vendor?");
+    if (!connectivity) throw fail("Choose SIM or Wi-Fi.");
+    if (connectivity === "sim" && !simNumber) throw fail("Enter the SIM number.");
+    if (!company) throw fail(direction === "out" ? "Which company is it going to?" : "Which company is it coming from?");
+    if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
+    const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
+    if (!shots.length) throw fail("Please take a photo of the machine.");
+    const photos = [];
+    for (const shot of shots) photos.push(await savePhoto(shot, `machine-${direction}`));
+    const { rows } = await db.query(
+      `INSERT INTO gate_machines (direction, serial, vendor_device_id, vendor, connectivity, sim_number, company, person, person_phone, staff, notes, photos, by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
+      [direction, serial, vendorDeviceId, vendor, connectivity, connectivity === "sim" ? simNumber : null, company,
+        text(b.person, 80) || null, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req)]
+    );
+    res.json(rows[0]);
+  }));
+  app.get("/gate/machines", auth, guard, handle("GATE MACHINES", async (req, res) => {
+    const { from, to } = rangeOf(req.query);
+    const { rows } = await db.query(
+      "SELECT * FROM gate_machines WHERE (at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY at DESC LIMIT 2000",
+      [TZ, from, to]
+    );
     res.json({ from, to, entries: rows });
   }));
 }
