@@ -290,7 +290,7 @@ export function registerGateRoutes(app, { auth }) {
     if (!driver) throw fail("Enter the delivery person's name.");
     if (driverPhone.length !== 10) throw fail("Enter the delivery person's 10-digit mobile number.");
     if (!(cases > 0) && !items.length) throw fail("How many cases?");
-    if (amount != null && !(amount >= 0)) throw fail("Enter the amount in rupees.");
+    if (cases > 0 && !(amount > 0)) throw fail("Enter the amount value (₹) from the invoice.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
     if (!shots.length) throw fail("Please take a photo of the goods.");
     const photos = [];
