@@ -94,6 +94,8 @@ export async function ensureGateRegister(database) {
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS asset_type TEXT NOT NULL DEFAULT 'machine';
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS device_name TEXT;
     ALTER TABLE gate_machines ALTER COLUMN serial DROP NOT NULL;
+    ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS brand TEXT;
+    ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS has_device BOOLEAN;
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
     ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
@@ -438,20 +440,27 @@ export function registerGateRoutes(app, { auth }) {
   app.post("/gate/machines", tablet, handle("GATE ASSET", async (req, res) => {
     const b = req.body || {};
     const direction = b.direction === "out" ? "out" : "in";
-    const assetType = ["machine", "device", "sim"].includes(b.asset_type) ? b.asset_type : "machine";
+    const assetType = ["machine", "device", "sim", "part", "other"].includes(b.asset_type) ? b.asset_type : "machine";
     if (assetType !== "machine") return saveSmallAsset(req, res, b, direction, assetType);
+    // A machine: its brand, and whether a vending device (VendVitor / Wendor / Vendikin) is fitted.
+    const brand = text(b.brand, 60);
+    const hasDevice = b.has_device === true || b.has_device === "yes";
     const serial = text(b.serial, 80).toUpperCase();
-    const vendorDeviceId = text(b.vendor_device_id, 80);
-    const vendor = text(b.vendor, 80);
-    const connectivity = ["sim", "wifi"].includes(b.connectivity) ? b.connectivity : "";
+    const vendorDeviceId = hasDevice ? text(b.vendor_device_id, 80) : "";
+    const vendor = hasDevice ? text(b.vendor, 80) : "";
+    const connectivity = hasDevice && ["sim", "wifi"].includes(b.connectivity) ? b.connectivity : "";
     const simNumber = text(b.sim_number, 40).replace(/\s+/g, "");
     const company = text(b.company, 120);
     const personPhone = String(b.person_phone || "").replace(/\D/g, "").slice(-10);
-    if (!serial) throw fail("Enter the device serial number.");
-    if (!vendorDeviceId) throw fail("Enter the vendor device ID.");
-    if (!vendor) throw fail("Which vendor?");
-    if (!connectivity) throw fail("Choose SIM or Wi-Fi.");
-    if (connectivity === "sim" && !simNumber) throw fail("Enter the SIM number.");
+    if (!brand) throw fail("Choose the machine brand.");
+    if (b.has_device == null || b.has_device === "") throw fail("Is a device fitted? Choose Yes or No.");
+    if (!serial) throw fail("Enter the machine serial number.");
+    if (hasDevice) {
+      if (!vendor) throw fail("Which device? (VendVitor / Wendor / Vendikin)");
+      if (!vendorDeviceId) throw fail("Enter the vendor device ID.");
+      if (!connectivity) throw fail("Choose SIM or Wi-Fi.");
+      if (connectivity === "sim" && !simNumber) throw fail("Enter the SIM number.");
+    }
     if (!company) throw fail(direction === "out" ? "Which company is it going to?" : "Which company is it coming from?");
     if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
@@ -459,33 +468,36 @@ export function registerGateRoutes(app, { auth }) {
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `machine-${direction}`));
     const { rows } = await db.query(
-      `INSERT INTO gate_machines (direction, serial, vendor_device_id, vendor, connectivity, sim_number, company, person, person_phone, staff, notes, photos, by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING *`,
-      [direction, serial, vendorDeviceId, vendor, connectivity, connectivity === "sim" ? simNumber : null, company,
-        text(b.person, 80) || null, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req)]
+      `INSERT INTO gate_machines (direction, serial, vendor_device_id, vendor, connectivity, sim_number, company, person, person_phone, staff, notes, photos, by, brand, has_device)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
+      [direction, serial, vendorDeviceId || null, vendor || null, connectivity || null, connectivity === "sim" ? simNumber : null, company,
+        text(b.person, 80) || null, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req), brand, hasDevice]
     );
     res.json(rows[0]);
   }));
-  // A device (name) or a SIM (number): where it goes and who takes it.
+  // A device (VendVitor / Wendor / Vendikin), a SIM (number), machine parts or anything else
+  // (what it is): where it goes and who takes it.
   async function saveSmallAsset(req, res, b, direction, assetType) {
     const deviceName = text(b.device_name, 120);
     const simNumber = text(b.sim_number, 40).replace(/\s+/g, "");
     const company = text(b.company, 120);
     const person = text(b.person, 80);
     const personPhone = String(b.person_phone || "").replace(/\D/g, "").slice(-10);
-    if (assetType === "device" && !deviceName) throw fail("Enter the device name.");
+    if (assetType === "device" && !deviceName) throw fail("Which device? (VendVitor / Wendor / Vendikin)");
+    if (assetType === "part" && !deviceName) throw fail("Which machine part?");
+    if (assetType === "other" && !deviceName) throw fail("What is it?");
     if (assetType === "sim" && !simNumber) throw fail("Enter the SIM number.");
     if (!company) throw fail(direction === "out" ? "Which location is it going to?" : "Which location is it coming from?");
     if (!person) throw fail(direction === "out" ? "Who is taking it?" : "Who is bringing it?");
     if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
-    if (!shots.length) throw fail(`Please take a photo of the ${assetType === "sim" ? "SIM" : "device"}.`);
+    if (!shots.length) throw fail(`Please take a photo of the ${({ sim: "SIM", device: "device", part: "part", other: "item" })[assetType]}.`);
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `${assetType}-${direction}`));
     const { rows } = await db.query(
       `INSERT INTO gate_machines (direction, asset_type, device_name, serial, sim_number, company, person, person_phone, staff, notes, photos, by)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [direction, assetType, assetType === "device" ? deviceName : null, text(b.serial, 80).toUpperCase() || null, assetType === "sim" ? simNumber : null,
+      [direction, assetType, assetType === "sim" ? null : deviceName, text(b.serial, 80).toUpperCase() || null, assetType === "sim" ? simNumber : null,
         company, person, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req)]
     );
     res.json(rows[0]);
