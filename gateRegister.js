@@ -42,6 +42,14 @@ async function newTabletKey() {
   );
   return tabletKey;
 }
+// Kiosk mode PIN (to leave kiosk mode on the tablet): kept hashed in app_settings.
+const pinHash = (pin, salt) => crypto.createHash("sha256").update(`${salt}:${pin}`).digest("hex");
+async function getKioskPin() {
+  const { rows } = await db.query("SELECT value FROM app_settings WHERE key = 'gate_kiosk_pin'");
+  return rows[0]?.value || "";
+}
+const wrongPins = { count: 0, until: 0 };
+
 const sameKey = (a, b) => { const x = Buffer.from(String(a || "")); const y = Buffer.from(String(b || "")); return x.length === y.length && crypto.timingSafeEqual(x, y); };
 
 export async function ensureGateRegister(database) {
@@ -205,6 +213,7 @@ export function registerGateRoutes(app, { auth }) {
       visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, ...v }) => v) : visitors.rows,
       stock_in: stock.rows.find((r) => r.direction === "in")?.n || 0,
       stock_out: stock.rows.find((r) => r.direction === "out")?.n || 0,
+      kiosk_pin: Boolean(await getKioskPin()),
       parties: parties.rows.map((r) => r.party),
     });
   }));
@@ -215,6 +224,35 @@ export function registerGateRoutes(app, { auth }) {
     const key = await newTabletKey();
     res.locals.activity = { section: "Gate register", action: "Made a new tablet link (the old one stopped working)" };
     res.json({ key });
+  }));
+
+  /* ----- Kiosk mode: a PIN made on the tablet; only that PIN (or the dashboard) ends it ----- */
+  app.post("/gate/kiosk/pin", tablet, handle("GATE KIOSK PIN", async (req, res) => {
+    const pin = String(req.body?.pin || "");
+    if (!/^\d{4,6}$/.test(pin)) throw fail("The PIN must be 4 to 6 digits.");
+    if (await getKioskPin()) throw fail("A kiosk PIN is already set. Remove it from the dashboard to make a new one.");
+    const salt = crypto.randomBytes(8).toString("hex");
+    await db.query(
+      "INSERT INTO app_settings (key, value, updated_at) VALUES ('gate_kiosk_pin', $1, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+      [`${salt}:${pinHash(pin, salt)}`]
+    );
+    res.json({ ok: true });
+  }));
+  app.post("/gate/kiosk/check", tablet, handle("GATE KIOSK CHECK", async (req, res) => {
+    if (Date.now() < wrongPins.until) throw fail(`Too many wrong tries. Try again in ${Math.ceil((wrongPins.until - Date.now()) / 1000)} seconds.`);
+    const saved = await getKioskPin();
+    if (!saved) return res.json({ ok: true });
+    const [salt, hash] = saved.split(":");
+    const ok = sameKey(pinHash(String(req.body?.pin || ""), salt), hash);
+    if (ok) wrongPins.count = 0;
+    else if (++wrongPins.count >= 5) { wrongPins.count = 0; wrongPins.until = Date.now() + 60000; }
+    res.json({ ok });
+  }));
+  app.get("/gate/kiosk", auth, guard, handle("GATE KIOSK", async (req, res) => res.json({ pin: Boolean(await getKioskPin()) })));
+  app.delete("/gate/kiosk/pin", auth, guard, handle("GATE KIOSK UNLOCK", async (req, res) => {
+    await db.query("DELETE FROM app_settings WHERE key = 'gate_kiosk_pin'");
+    res.locals.activity = { section: "Gate register", action: "Removed the kiosk PIN (the tablet leaves kiosk mode)" };
+    res.json({ ok: true });
   }));
 
   /* ----- Staff list (kept in the dashboard) ----- */
