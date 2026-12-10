@@ -8,7 +8,11 @@
         it, photos of goods / invoice). It does not change Live Stock.
     Photos go to Cloudinary (snackit/gate) and are deleted after 90 days
     (GATE_PHOTO_DAYS); the entries themselves are kept.
+    No login on the tablet: it opens a private link (/?gate=<key>) copied from the dashboard;
+    the key only allows the tablet's own actions (marking, checking in / out, stock entries),
+    never the history. "Make a new link" in the dashboard stops the old one.
 ========================================================= */
+import crypto from "crypto";
 import cloudinary from "./cloudinary.js";
 import { hasPage } from "./accessControl.js";
 import { destroyFiles } from "./imageRetention.js";
@@ -21,8 +25,27 @@ const text = (value, max = 200) => String(value ?? "").replace(/\s+/g, " ").trim
 const isDay = (value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value || ""));
 const fail = (message) => Object.assign(new Error(message), { expose: true });
 
+// The tablet's key (app_settings "gate_tablet_key"), made once.
+let tabletKey = null;
+async function getTabletKey(fresh = false) {
+  if (tabletKey && !fresh) return tabletKey;
+  const { rows } = await db.query("SELECT value FROM app_settings WHERE key = 'gate_tablet_key'");
+  if (rows[0]?.value) { tabletKey = rows[0].value; return tabletKey; }
+  return newTabletKey();
+}
+async function newTabletKey() {
+  tabletKey = crypto.randomBytes(18).toString("base64url");
+  await db.query(
+    "INSERT INTO app_settings (key, value, updated_at) VALUES ('gate_tablet_key', $1, NOW()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()",
+    [tabletKey]
+  );
+  return tabletKey;
+}
+const sameKey = (a, b) => { const x = Buffer.from(String(a || "")); const y = Buffer.from(String(b || "")); return x.length === y.length && crypto.timingSafeEqual(x, y); };
+
 export async function ensureGateRegister(database) {
   db = database;
+  await db.query("CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TIMESTAMPTZ DEFAULT NOW())");
   await db.query(`
     CREATE TABLE IF NOT EXISTS gate_staff (
       id SERIAL PRIMARY KEY, name TEXT NOT NULL, role TEXT, phone TEXT,
@@ -107,6 +130,17 @@ export async function cleanGatePhotos() {
 export function registerGateRoutes(app, { auth }) {
   const guard = (req, res, next) => (hasPage(req.user, "gate") ? next() : res.status(403).json({ error: "No access to the Gate register" }));
   const who = (req) => req.user?.name || req.user?.username || null;
+  // The tablet (its key, no login), or a logged-in person with the Gate register.
+  const tablet = async (req, res, next) => {
+    const key = req.headers["x-gate-key"];
+    if (!key) return auth(req, res, () => guard(req, res, next));
+    try {
+      if (sameKey(key, await getTabletKey())) { req.user = { name: "Gate tablet", tablet: true }; return next(); }
+      return res.status(401).json({ error: "This tablet link has been changed. Open the new link from the dashboard (Gate Register)." });
+    } catch (err) {
+      return res.status(500).json({ error: "Server error" });
+    }
+  };
   const handle = (label, fn) => async (req, res) => {
     try { await fn(req, res); } catch (err) {
       console.log(`${label} ERROR:`, err.message);
@@ -115,23 +149,32 @@ export function registerGateRoutes(app, { auth }) {
   };
 
   // The tablet's home: who is in, visitors inside, stock entries today.
-  app.get("/gate/today", auth, guard, handle("GATE TODAY", async (req, res) => {
+  app.get("/gate/today", tablet, handle("GATE TODAY", async (req, res) => {
     const today = istDay();
     const [staff, visitors, stock] = await Promise.all([
       staffWithToday(),
       db.query("SELECT id, name, phone, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
       db.query("SELECT direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1", [TZ, today]),
     ]);
-    const active = staff.filter((s) => s.active);
+    // The tablet doesn't need phone numbers.
+    const active = staff.filter((s) => s.active).map(({ phone, ...s }) => (req.user?.tablet ? s : { ...s, phone }));
     res.json({
       today,
       staff: active,
       present: active.filter((s) => s.last?.kind === "in").length,
       came: active.filter((s) => s.first_in).length,
-      visitors_inside: visitors.rows,
+      visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, ...v }) => v) : visitors.rows,
       stock_in: stock.rows.find((r) => r.direction === "in")?.n || 0,
       stock_out: stock.rows.find((r) => r.direction === "out")?.n || 0,
     });
+  }));
+
+  /* ----- The tablet's private link (dashboard only) ----- */
+  app.get("/gate/tablet-key", auth, guard, handle("GATE KEY", async (req, res) => res.json({ key: await getTabletKey() })));
+  app.post("/gate/tablet-key", auth, guard, handle("GATE KEY NEW", async (req, res) => {
+    const key = await newTabletKey();
+    res.locals.activity = { section: "Gate register", action: "Made a new tablet link (the old one stopped working)" };
+    res.json({ key });
   }));
 
   /* ----- Staff list (kept in the dashboard) ----- */
@@ -154,7 +197,7 @@ export function registerGateRoutes(app, { auth }) {
   }));
 
   /* ----- Attendance ----- */
-  app.post("/gate/attendance", auth, guard, handle("GATE ATTENDANCE", async (req, res) => {
+  app.post("/gate/attendance", tablet, handle("GATE ATTENDANCE", async (req, res) => {
     const { rows: staffRows } = await db.query("SELECT id, name FROM gate_staff WHERE id = $1 AND active", [req.body?.staff_id]);
     if (!staffRows.length) throw fail("Pick your name from the list.");
     const staff = staffRows[0];
@@ -184,7 +227,7 @@ export function registerGateRoutes(app, { auth }) {
   }));
 
   /* ----- Visitors ----- */
-  app.post("/gate/visitors", auth, guard, handle("GATE VISITOR", async (req, res) => {
+  app.post("/gate/visitors", tablet, handle("GATE VISITOR", async (req, res) => {
     const b = req.body || {};
     const name = text(b.name, 80);
     const phone = String(b.phone || "").replace(/\D/g, "").slice(-10);
@@ -199,7 +242,7 @@ export function registerGateRoutes(app, { auth }) {
     );
     res.json(rows[0]);
   }));
-  app.post("/gate/visitors/:id/out", auth, guard, handle("GATE VISITOR OUT", async (req, res) => {
+  app.post("/gate/visitors/:id/out", tablet, handle("GATE VISITOR OUT", async (req, res) => {
     const { rows } = await db.query("UPDATE gate_visitors SET out_at = NOW(), out_by = $2 WHERE id = $1 AND out_at IS NULL RETURNING *", [req.params.id, who(req)]);
     if (!rows.length) throw fail("This visitor is already checked out.");
     res.json(rows[0]);
@@ -214,7 +257,7 @@ export function registerGateRoutes(app, { auth }) {
   }));
 
   /* ----- Stock inward / outward (register only) ----- */
-  app.post("/gate/stock", auth, guard, handle("GATE STOCK", async (req, res) => {
+  app.post("/gate/stock", tablet, handle("GATE STOCK", async (req, res) => {
     const b = req.body || {};
     const direction = b.direction === "out" ? "out" : "in";
     const party = text(b.party, 120);
