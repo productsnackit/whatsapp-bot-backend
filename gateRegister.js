@@ -6,7 +6,8 @@
       - Visitors (visitor / vendor / delivery person): check-in with a photo; a returning phone
         number fills in the name; checked out from the "inside now" list.
       - Returns inward / outward (outward: regular stock or expired) — same form as stock.
-      - Machines inward / outward: serial, vendor device ID, vendor, SIM / Wi-Fi, company, photo.
+      - Assets inward / outward: a machine (serial, vendor device ID, vendor, SIM / Wi-Fi, company),
+        a device (name, location, who takes it) or a SIM (number, location, who takes it), with a photo.
       - Stock inward / outward: a register only (distributor / company, delivery person and
         mobile, cases, amount, invoice, photos of goods / invoice). It does not change Live Stock.
     Photos go to Cloudinary (snackit/gate) and are deleted after 90 days
@@ -90,6 +91,9 @@ export async function ensureGateRegister(database) {
       photos JSONB NOT NULL DEFAULT '[]', photo_deleted_at TIMESTAMPTZ, at TIMESTAMPTZ NOT NULL DEFAULT NOW(), by TEXT
     );
     CREATE INDEX IF NOT EXISTS gate_machines_at ON gate_machines (at);
+    ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS asset_type TEXT NOT NULL DEFAULT 'machine';
+    ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS device_name TEXT;
+    ALTER TABLE gate_machines ALTER COLUMN serial DROP NOT NULL;
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
     ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
@@ -441,10 +445,12 @@ export function registerGateRoutes(app, { auth }) {
     res.json({ from, to, entries: rows });
   }));
 
-  /* ----- Machine inward / outward (vending machines coming in or going out) ----- */
-  app.post("/gate/machines", tablet, handle("GATE MACHINE", async (req, res) => {
+  /* ----- Asset inward / outward: a machine, a device or a SIM ----- */
+  app.post("/gate/machines", tablet, handle("GATE ASSET", async (req, res) => {
     const b = req.body || {};
     const direction = b.direction === "out" ? "out" : "in";
+    const assetType = ["machine", "device", "sim"].includes(b.asset_type) ? b.asset_type : "machine";
+    if (assetType !== "machine") return saveSmallAsset(req, res, b, direction, assetType);
     const serial = text(b.serial, 80).toUpperCase();
     const vendorDeviceId = text(b.vendor_device_id, 80);
     const vendor = text(b.vendor, 80);
@@ -471,6 +477,30 @@ export function registerGateRoutes(app, { auth }) {
     );
     res.json(rows[0]);
   }));
+  // A device (name) or a SIM (number): where it goes and who takes it.
+  async function saveSmallAsset(req, res, b, direction, assetType) {
+    const deviceName = text(b.device_name, 120);
+    const simNumber = text(b.sim_number, 40).replace(/\s+/g, "");
+    const company = text(b.company, 120);
+    const person = text(b.person, 80);
+    const personPhone = String(b.person_phone || "").replace(/\D/g, "").slice(-10);
+    if (assetType === "device" && !deviceName) throw fail("Enter the device name.");
+    if (assetType === "sim" && !simNumber) throw fail("Enter the SIM number.");
+    if (!company) throw fail(direction === "out" ? "Which location is it going to?" : "Which location is it coming from?");
+    if (!person) throw fail(direction === "out" ? "Who is taking it?" : "Who is bringing it?");
+    if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
+    const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
+    if (!shots.length) throw fail(`Please take a photo of the ${assetType === "sim" ? "SIM" : "device"}.`);
+    const photos = [];
+    for (const shot of shots) photos.push(await savePhoto(shot, `${assetType}-${direction}`));
+    const { rows } = await db.query(
+      `INSERT INTO gate_machines (direction, asset_type, device_name, serial, sim_number, company, person, person_phone, staff, notes, photos, by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      [direction, assetType, assetType === "device" ? deviceName : null, text(b.serial, 80).toUpperCase() || null, assetType === "sim" ? simNumber : null,
+        company, person, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req)]
+    );
+    res.json(rows[0]);
+  }
   app.get("/gate/machines", auth, guard, handle("GATE MACHINES", async (req, res) => {
     const { from, to } = rangeOf(req.query);
     const { rows } = await db.query(
