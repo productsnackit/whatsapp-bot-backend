@@ -215,7 +215,7 @@ export function registerGateRoutes(app, { auth }) {
   // The tablet's home: who is in, visitors inside, stock entries today.
   app.get("/gate/today", tablet, handle("GATE TODAY", async (req, res) => {
     const today = istDay();
-    const [staff, visitors, stock, parties, machines, vendors, others] = await Promise.all([
+    const [staff, visitors, stock, parties, machines, vendors] = await Promise.all([
       staffWithToday(),
       db.query("SELECT id, kind, name, phone, email, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
       db.query("SELECT category, direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1, 2", [TZ, today]),
@@ -223,12 +223,6 @@ export function registerGateRoutes(app, { auth }) {
       db.query("SELECT party, MAX(at) AS last FROM gate_stock WHERE party IS NOT NULL AND at > NOW() - INTERVAL '180 days' GROUP BY party ORDER BY last DESC LIMIT 80"),
       db.query("SELECT direction, COUNT(*)::int AS n FROM gate_machines WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1", [TZ, today]),
       db.query("SELECT vendor, MAX(at) AS last FROM gate_machines WHERE vendor IS NOT NULL GROUP BY vendor ORDER BY last DESC LIMIT 40"),
-      // Helpers and security: who is inside now (their last mark today is IN).
-      db.query(
-        `SELECT DISTINCT ON (role, LOWER(name)) role, name, kind FROM gate_attendance
-          WHERE role IS NOT NULL AND (at AT TIME ZONE $1)::date = $2::date ORDER BY role, LOWER(name), at DESC`,
-        [TZ, today]
-      ),
     ]);
     const count = (category, direction) => stock.rows.find((r) => r.category === category && r.direction === direction)?.n || 0;
     // The tablet doesn't need phone numbers.
@@ -236,8 +230,8 @@ export function registerGateRoutes(app, { auth }) {
     res.json({
       today,
       staff: active,
-      present: active.filter((s) => s.last?.kind === "in").length + others.rows.filter((r) => r.kind === "in").length,
-      came: active.filter((s) => s.first_in).length + others.rows.length,
+      present: active.filter((s) => s.last?.kind === "in").length,
+      came: active.filter((s) => s.first_in).length,
       visitors_inside: req.user?.tablet ? visitors.rows.map(({ phone, email, ...v }) => v) : visitors.rows,
       stock_in: count("stock", "in"),
       stock_out: count("stock", "out"),
@@ -309,17 +303,12 @@ export function registerGateRoutes(app, { auth }) {
 
   /* ----- Attendance ----- */
   app.post("/gate/attendance", tablet, handle("GATE ATTENDANCE", async (req, res) => {
-    // Helpers and security: no fixed list, they write their name and a selfie is needed.
+    // Helpers and security: no name, they tap IN or OUT and the selfie shows who it was.
     const role = ["helper", "security"].includes(req.body?.role) ? req.body.role : null;
     if (role) {
-      const name = text(req.body?.name, 80);
-      if (name.length < 2) throw fail("Write your name.");
-      const { rows: lastRows } = await db.query(
-        "SELECT kind, at FROM gate_attendance WHERE role = $1 AND LOWER(name) = LOWER($2) AND (at AT TIME ZONE $3)::date = $4::date ORDER BY at DESC LIMIT 1",
-        [role, name, TZ, istDay()]
-      );
-      const kind = lastRows[0]?.kind === "in" ? "out" : "in";
-      if (lastRows[0] && Date.now() - new Date(lastRows[0].at).getTime() < 60 * 1000) throw fail(`Already marked ${lastRows[0].kind.toUpperCase()} just now.`);
+      const name = text(req.body?.name, 80) || (role === "helper" ? "Helper" : "Security");
+      const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : "";
+      if (!kind) throw fail("Tap IN or OUT.");
       const photo = await savePhoto(req.body?.photo, "attendance");
       const { rows } = await db.query(
         "INSERT INTO gate_attendance (staff_id, name, kind, photo, by, role) VALUES (NULL, $1, $2, $3, $4, $5) RETURNING *",
