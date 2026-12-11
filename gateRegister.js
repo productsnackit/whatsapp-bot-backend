@@ -528,7 +528,7 @@ export function registerGateRoutes(app, { auth }) {
     if (!(cases > 0) && !items.length) throw fail("How many cases?");
     if (cases > 0 && !(amount > 0)) throw fail("Enter the amount value (₹) from the invoice.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
-    if (!shots.length) throw fail("Please take a photo of the goods.");
+    if (!shots.length) throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the goods.");
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `${category}-${direction}`));
     const { rows } = await db.query(
@@ -578,7 +578,7 @@ export function registerGateRoutes(app, { auth }) {
     if (!company) throw fail(direction === "out" ? "Which company is it going to?" : "Which company is it coming from?");
     if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
-    if (!shots.length) throw fail("Please take a photo of the machine.");
+    if (!shots.length) throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the machine.");
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `machine-${direction}`));
     const { rows } = await db.query(
@@ -605,7 +605,7 @@ export function registerGateRoutes(app, { auth }) {
     if (!person) throw fail(direction === "out" ? "Who is taking it?" : "Who is bringing it?");
     if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
-    if (!shots.length) throw fail(`Please take a photo of the ${({ sim: "SIM", device: "device", part: "part", other: "item" })[assetType]}.`);
+    if (!shots.length) throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : `Please take a photo of the ${({ sim: "SIM", device: "device", part: "part", other: "item" })[assetType]}.`);
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `${assetType}-${direction}`));
     const { rows } = await db.query(
