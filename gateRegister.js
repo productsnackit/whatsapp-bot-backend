@@ -199,7 +199,7 @@ const istDate = (at) => (at ? istDay(at) : "");
 const istTime = (at) => (at ? new Date(at).toLocaleTimeString("en-IN", { timeZone: TZ, hour: "2-digit", minute: "2-digit", hour12: false }) : "");
 const KIND = { visitor: "Visitor", vendor: "Vendor", samples: "Samples", delivery: "Delivery person" };
 const ASSET = { machine: "Machine", device: "Device", sim: "SIM", part: "Machine part", other: "Other" };
-const ROLE = { helper: "Helper", security: "Security" };
+const ROLE = { helper: "Helper", security: "Security", ops: "Office - Ops" };
 const round2 = (n) => Math.round(Number(n || 0) * 100) / 100;
 
 function sheetOf(rows) {
@@ -252,6 +252,7 @@ export async function gateWorkbook(from, to) {
     ["Attendance", "Employee hours (total)", round2(empHours), "", ""],
     ["Attendance", "Helpers IN", att.rows.filter((m) => m.role === "helper" && m.kind === "in").length, "", ""],
     ["Attendance", "Security IN", att.rows.filter((m) => m.role === "security" && m.kind === "in").length, "", ""],
+    ["Attendance", "Office - Ops (refillers) IN", att.rows.filter((m) => m.role === "ops" && m.kind === "in").length, "", ""],
     ...Object.entries(KIND).map(([k, l]) => ["Visitors", l, vis.rows.filter((v) => (v.kind || "visitor") === k).length, "", ""]),
     ["Visitors", "All visitors", vis.rows.length, "", ""],
     ["Stock", "Inward", ...sumOf(goods("stock", "in"))],
@@ -419,10 +420,10 @@ export function registerGateRoutes(app, { auth }) {
 
   /* ----- Attendance ----- */
   app.post("/gate/attendance", tablet, handle("GATE ATTENDANCE", async (req, res) => {
-    // Helpers and security: no name, they tap IN or OUT and the selfie shows who it was.
-    const role = ["helper", "security"].includes(req.body?.role) ? req.body.role : null;
+    // Helpers, security and Office - Ops (refillers): no name, they tap IN or OUT and the selfie shows who it was.
+    const role = ["helper", "security", "ops"].includes(req.body?.role) ? req.body.role : null;
     if (role) {
-      const name = text(req.body?.name, 80) || (role === "helper" ? "Helper" : "Security");
+      const name = text(req.body?.name, 80) || ROLE[role];
       const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : "";
       if (!kind) throw fail("Tap IN or OUT.");
       const photo = await savePhoto(req.body?.photo, "attendance");
