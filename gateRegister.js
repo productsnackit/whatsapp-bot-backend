@@ -524,7 +524,7 @@ export function registerGateRoutes(app, { auth }) {
     const amount = b.amount === "" || b.amount == null ? null : Math.round(Number(String(b.amount).replace(/[^\d.]/g, "")) * 100) / 100;
     if (!party) throw fail(direction === "in" ? "Which distributor / company is it from?" : "Which distributor / company is it going to?");
     if (!driver) throw fail("Enter the delivery person's name.");
-    if (driverPhone.length !== 10) throw fail("Enter the delivery person's 10-digit mobile number.");
+    if (driverPhone && driverPhone.length !== 10) throw fail("The delivery person's mobile must be 10 digits (or leave it empty).");
     if (!(cases > 0) && !items.length) throw fail("How many cases?");
     if (cases > 0 && !(amount > 0)) throw fail("Enter the amount value (₹) from the invoice.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
