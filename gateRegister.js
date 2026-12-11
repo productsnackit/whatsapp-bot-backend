@@ -468,7 +468,12 @@ export function registerGateRoutes(app, { auth }) {
       "SELECT kind, at FROM gate_attendance WHERE staff_id = $1 AND (at AT TIME ZONE $2)::date = $3::date ORDER BY at DESC LIMIT 1",
       [staff.id, TZ, istDay()]
     );
-    const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : lastRows[0]?.kind === "in" ? "out" : "in";
+    // Once checked OUT, that's the end of their day: no IN again until midnight (India time).
+    if (lastRows[0]?.kind === "out") {
+      const at = new Date(lastRows[0].at).toLocaleTimeString("en-IN", { timeZone: TZ, hour: "numeric", minute: "2-digit" });
+      throw fail(`${staff.name.split(" ")[0]}, you already checked OUT today at ${at}. You can check IN again tomorrow.`);
+    }
+    const kind = lastRows[0]?.kind === "in" ? "out" : "in";
     // The same mark twice within 2 minutes (a double tap) counts once.
     if (lastRows[0] && lastRows[0].kind === kind && Date.now() - new Date(lastRows[0].at).getTime() < 2 * 60 * 1000) throw fail(`Already marked ${kind.toUpperCase()} just now.`);
     // Employees: no selfie (a photo is kept only if one is sent). Office - Ops: selfie needed.
