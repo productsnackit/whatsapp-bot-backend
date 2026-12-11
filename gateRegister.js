@@ -98,6 +98,7 @@ export async function ensureGateRegister(database) {
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS brand TEXT;
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS has_device BOOLEAN;
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
+    ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS team TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
     ALTER TABLE gate_visitors ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'visitor';
     CREATE INDEX IF NOT EXISTS gate_visitors_phone ON gate_visitors (phone);
@@ -105,6 +106,29 @@ export async function ensureGateRegister(database) {
     ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS cases INTEGER;
     ALTER TABLE gate_stock ADD COLUMN IF NOT EXISTS amount NUMERIC(14, 2);
   `);
+  await seedOpsTeam();
+}
+
+/* Office - Ops (refillers): their own list on the tablet (name + selfie). The first list is put in
+   once; after that it is kept on the dashboard's Staff tab (add, edit, hide). */
+const OPS_TEAM = [
+  "Augustin Anandraj", "Saroj Kumar Sharma", "Rajan Kumar Paswad", "Rishi Kumar Thakur", "Rajesh", "Kaushal patel",
+  "Rafi", "Ashok Kumar Choudhary", "Bhushan Kumar", "Akash Kumar", "Jitendar Kumar", "Nitish Kumar", "Karan Kumar Sharma R",
+  "Manoj Kumar Sah ESI", "Charan", "MD Chand", "Kailash Kumar Kamat", "Saroj Kumar Mahaseth", "Vinod", "Vishnu", "Vijay",
+  "Pramod", "Haresh", "Rahul", "Karan Kumar Sharma",
+];
+async function seedOpsTeam() {
+  const done = await db.query("SELECT 1 FROM app_settings WHERE key = 'gate_ops_seeded'");
+  if (done.rows.length) return;
+  for (const name of OPS_TEAM) {
+    await db.query(
+      `INSERT INTO gate_staff (name, role, team) SELECT $1, 'Office - Ops', 'ops'
+        WHERE NOT EXISTS (SELECT 1 FROM gate_staff WHERE team = 'ops' AND LOWER(TRIM(name)) = LOWER($1))`,
+      [name]
+    );
+  }
+  await db.query("INSERT INTO app_settings (key, value) VALUES ('gate_ops_seeded', $1) ON CONFLICT (key) DO NOTHING", [new Date().toISOString()]);
+  console.log(`🚚 Gate register: Office - Ops list added (${OPS_TEAM.length} names)`);
 }
 
 // A photo from the tablet camera (a data: URL) → Cloudinary.
@@ -137,9 +161,9 @@ export async function syncEmployees(force = false) {
   if (!db || (!force && Date.now() - lastSync < 60000)) return;
   lastSync = Date.now();
   const people = (global.internalUsers || []).filter((u) => u && u.id != null && String(u.name || "").trim());
-  const { rows } = await db.query("SELECT id, name, employee_id FROM gate_staff");
+  const { rows } = await db.query("SELECT id, name, employee_id, team FROM gate_staff");
   const byEmployee = new Map(rows.filter((r) => r.employee_id).map((r) => [r.employee_id, r]));
-  const byName = new Map(rows.filter((r) => !r.employee_id).map((r) => [r.name.trim().toLowerCase(), r]));
+  const byName = new Map(rows.filter((r) => !r.employee_id && r.team !== "ops").map((r) => [r.name.trim().toLowerCase(), r]));
   for (const u of people) {
     const employeeId = String(u.id);
     const name = String(u.name).trim().slice(0, 80);
@@ -160,7 +184,7 @@ async function staffWithToday() {
   await syncEmployees().catch((err) => console.error("GATE EMPLOYEE SYNC:", err.message));
   const today = istDay();
   const { rows } = await db.query(
-    `SELECT s.id, s.name, s.role, s.phone, s.active, (s.employee_id IS NOT NULL) AS employee,
+    `SELECT s.id, s.name, s.role, s.phone, s.active, s.team, (s.employee_id IS NOT NULL) AS employee,
             (SELECT json_build_object('kind', a.kind, 'at', a.at) FROM gate_attendance a
               WHERE a.staff_id = s.id AND (a.at AT TIME ZONE $1)::date = $2::date ORDER BY a.at DESC LIMIT 1) AS last,
             (SELECT MIN(a.at) FROM gate_attendance a WHERE a.staff_id = s.id AND a.kind = 'in' AND (a.at AT TIME ZONE $1)::date = $2::date) AS first_in
@@ -228,16 +252,16 @@ export async function gateWorkbook(from, to) {
     const day = istDate(m.at);
     const who = m.staff_id ? `s${m.staff_id}` : `r${m.role}`;
     const key = `${day}|${who}`;
-    if (!days.has(key)) days.set(key, { day, name: m.staff_id ? m.name : ROLE[m.role] || m.role, type: m.staff_id ? "Employee" : ROLE[m.role] || "", dept: m.dept || "", marks: [] });
+    if (!days.has(key)) days.set(key, { day, named: Boolean(m.staff_id), name: m.staff_id ? m.name : ROLE[m.role] || m.role, type: m.staff_id ? (m.role === "ops" ? ROLE.ops : "Employee") : ROLE[m.role] || "", dept: m.dept || "", marks: [] });
     days.get(key).marks.push(m);
   }
   const dayRows = [...days.values()].map((d) => {
     const ins = d.marks.filter((m) => m.kind === "in");
     const outs = d.marks.filter((m) => m.kind === "out");
     let ms = 0; let open = null;
-    if (d.type === "Employee") for (const m of d.marks) { if (m.kind === "in") open = open || new Date(m.at).getTime(); else if (open) { ms += new Date(m.at).getTime() - open; open = null; } }
-    return [d.day, d.name, d.type, d.dept, istTime(ins[0]?.at), outs.length ? istTime(outs[outs.length - 1].at) : (d.type === "Employee" ? "No OUT" : ""),
-      d.type === "Employee" ? round2(ms / 3600000) : "", ins.length, outs.length];
+    if (d.named) for (const m of d.marks) { if (m.kind === "in") open = open || new Date(m.at).getTime(); else if (open) { ms += new Date(m.at).getTime() - open; open = null; } }
+    return [d.day, d.name, d.type, d.dept, istTime(ins[0]?.at), outs.length ? istTime(outs[outs.length - 1].at) : (d.named ? "No OUT" : ""),
+      d.named ? round2(ms / 3600000) : "", ins.length, outs.length];
   }).sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
 
   const empHours = dayRows.filter((r) => r[2] === "Employee").reduce((t, r) => t + (Number(r[6]) || 0), 0);
@@ -252,7 +276,8 @@ export async function gateWorkbook(from, to) {
     ["Attendance", "Employee hours (total)", round2(empHours), "", ""],
     ["Attendance", "Helpers IN", att.rows.filter((m) => m.role === "helper" && m.kind === "in").length, "", ""],
     ["Attendance", "Security IN", att.rows.filter((m) => m.role === "security" && m.kind === "in").length, "", ""],
-    ["Attendance", "Office - Ops (refillers) IN", att.rows.filter((m) => m.role === "ops" && m.kind === "in").length, "", ""],
+    ["Attendance", "Office - Ops days present", dayRows.filter((r) => r[2] === ROLE.ops).length, "", ""],
+    ["Attendance", "Office - Ops hours (total)", round2(dayRows.filter((r) => r[2] === ROLE.ops).reduce((t, r) => t + (Number(r[6]) || 0), 0)), "", ""],
     ...Object.entries(KIND).map(([k, l]) => ["Visitors", l, vis.rows.filter((v) => (v.kind || "visitor") === k).length, "", ""]),
     ["Visitors", "All visitors", vis.rows.length, "", ""],
     ["Stock", "Inward", ...sumOf(goods("stock", "in"))],
@@ -268,7 +293,7 @@ export async function gateWorkbook(from, to) {
 
   XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Name", "Type", "Department", "First IN", "Last OUT", "Hours", "IN marks", "OUT marks"], ...dayRows]), "Attendance by day");
   XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "Name", "Type", "Department", "IN / OUT", "Selfie"],
-    ...att.rows.map((m) => [istDate(m.at), istTime(m.at), m.staff_id ? m.name : ROLE[m.role] || m.name, m.staff_id ? "Employee" : ROLE[m.role] || "", m.dept || "", m.kind.toUpperCase(), m.photo || ""])]), "Attendance marks");
+    ...att.rows.map((m) => [istDate(m.at), istTime(m.at), m.staff_id ? m.name : ROLE[m.role] || m.name, m.staff_id ? (m.role === "ops" ? ROLE.ops : "Employee") : ROLE[m.role] || "", m.dept || "", m.kind.toUpperCase(), m.photo || ""])]), "Attendance marks");
   XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "In", "Out", "Minutes inside", "Type", "Name", "Mobile", "Email", "Company", "Purpose", "Host", "People", "Vehicle", "Photo"],
     ...vis.rows.map((v) => [istDate(v.in_at), istTime(v.in_at), v.out_at ? istTime(v.out_at) : "Inside", v.out_at ? Math.round((new Date(v.out_at) - new Date(v.in_at)) / 60000) : "",
       KIND[v.kind || "visitor"], v.name, v.phone || "", v.email || "", v.company || "", v.purpose || "", v.meet || "", v.people || 1, v.vehicle || "", v.photo || ""])]), "Visitors");
@@ -404,8 +429,10 @@ export function registerGateRoutes(app, { auth }) {
   app.post("/gate/staff", auth, guard, handle("GATE STAFF ADD", async (req, res) => {
     const name = text(req.body?.name, 80);
     if (!name) throw fail("Name is needed.");
-    const { rows } = await db.query("INSERT INTO gate_staff (name, role, phone) VALUES ($1, $2, $3) RETURNING *", [name, text(req.body?.role, 80) || null, text(req.body?.phone, 20) || null]);
-    res.locals.activity = { section: "Gate register", action: `Added staff ${name}` };
+    const team = req.body?.team === "ops" ? "ops" : null;
+    const { rows } = await db.query("INSERT INTO gate_staff (name, role, phone, team) VALUES ($1, $2, $3, $4) RETURNING *",
+      [name, text(req.body?.role, 80) || (team ? ROLE.ops : null), text(req.body?.phone, 20) || null, team]);
+    res.locals.activity = { section: "Gate register", action: `Added ${team ? "Office - Ops" : "staff"} ${name}` };
     res.json(rows[0]);
   }));
   app.patch("/gate/staff/:id", auth, guard, handle("GATE STAFF EDIT", async (req, res) => {
@@ -420,8 +447,8 @@ export function registerGateRoutes(app, { auth }) {
 
   /* ----- Attendance ----- */
   app.post("/gate/attendance", tablet, handle("GATE ATTENDANCE", async (req, res) => {
-    // Helpers, security and Office - Ops (refillers): no name, they tap IN or OUT and the selfie shows who it was.
-    const role = ["helper", "security", "ops"].includes(req.body?.role) ? req.body.role : null;
+    // Helpers and security: no name, they tap IN or OUT and the selfie shows who it was.
+    const role = ["helper", "security"].includes(req.body?.role) && !req.body?.staff_id ? req.body.role : null;
     if (role) {
       const name = text(req.body?.name, 80) || ROLE[role];
       const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : "";
@@ -433,7 +460,7 @@ export function registerGateRoutes(app, { auth }) {
       );
       return res.json(rows[0]);
     }
-    const { rows: staffRows } = await db.query("SELECT id, name FROM gate_staff WHERE id = $1 AND active", [req.body?.staff_id]);
+    const { rows: staffRows } = await db.query("SELECT id, name, team FROM gate_staff WHERE id = $1 AND active", [req.body?.staff_id]);
     if (!staffRows.length) throw fail("Pick your name from the list.");
     const staff = staffRows[0];
     // IN, or OUT when the last mark today was IN.
@@ -444,11 +471,12 @@ export function registerGateRoutes(app, { auth }) {
     const kind = ["in", "out"].includes(req.body?.kind) ? req.body.kind : lastRows[0]?.kind === "in" ? "out" : "in";
     // The same mark twice within 2 minutes (a double tap) counts once.
     if (lastRows[0] && lastRows[0].kind === kind && Date.now() - new Date(lastRows[0].at).getTime() < 2 * 60 * 1000) throw fail(`Already marked ${kind.toUpperCase()} just now.`);
-    // Employees: no selfie (a photo is kept only if one is sent).
-    const photo = req.body?.photo ? await savePhoto(req.body.photo, "attendance") : null;
+    // Employees: no selfie (a photo is kept only if one is sent). Office - Ops: selfie needed.
+    const ops = staff.team === "ops";
+    const photo = ops || req.body?.photo ? await savePhoto(req.body?.photo, "attendance") : null;
     const { rows } = await db.query(
-      "INSERT INTO gate_attendance (staff_id, name, kind, photo, by) VALUES ($1, $2, $3, $4, $5) RETURNING *",
-      [staff.id, staff.name, kind, photo, who(req)]
+      "INSERT INTO gate_attendance (staff_id, name, kind, photo, by, role) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *",
+      [staff.id, staff.name, kind, photo, who(req), ops ? "ops" : null]
     );
     res.json(rows[0]);
   }));
