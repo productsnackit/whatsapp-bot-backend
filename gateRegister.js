@@ -295,7 +295,7 @@ export async function gateWorkbook(from, to) {
   XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "Name", "Type", "Department", "IN / OUT", "Selfie"],
     ...att.rows.map((m) => [istDate(m.at), istTime(m.at), m.staff_id ? m.name : ROLE[m.role] || m.name, m.staff_id ? (m.role === "ops" ? ROLE.ops : "Employee") : ROLE[m.role] || "", m.dept || "", m.kind.toUpperCase(), m.photo || ""])]), "Attendance marks");
   XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "In", "Out", "Minutes inside", "Type", "Name", "Mobile", "Email", "Company", "Purpose", "Host", "People", "Vehicle", "Photo"],
-    ...vis.rows.map((v) => [istDate(v.in_at), istTime(v.in_at), v.out_at ? istTime(v.out_at) : "Inside", v.out_at ? Math.round((new Date(v.out_at) - new Date(v.in_at)) / 60000) : "",
+    ...vis.rows.map((v) => [istDate(v.in_at), istTime(v.in_at), v.out_at ? istTime(v.out_at) : istDay(v.in_at) === istDay() ? "Inside" : "No OUT", v.out_at ? Math.round((new Date(v.out_at) - new Date(v.in_at)) / 60000) : "",
       KIND[v.kind || "visitor"], v.name, v.phone || "", v.email || "", v.company || "", v.purpose || "", v.meet || "", v.people || 1, v.vehicle || "", v.photo || ""])]), "Visitors");
   const goodsRows = (category) => [["Date", "Time", "In / Out", ...(category === "return" ? ["Regular / Expired"] : []), "Distributor / company", "Cases", "Amount (₹)", "Delivery person", "Mobile", "Invoice / DC", "Vehicle", "Handled by", "Notes", "Photos"],
     ...stock.rows.filter((r) => (r.category || "stock") === category).map((r) => [istDate(r.at), istTime(r.at), r.direction === "in" ? "Inward" : "Outward",
@@ -350,7 +350,7 @@ export function registerGateRoutes(app, { auth }) {
     const today = istDay();
     const [staff, visitors, stock, parties, machines, vendors] = await Promise.all([
       staffWithToday(),
-      db.query("SELECT id, kind, name, phone, email, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL ORDER BY in_at DESC LIMIT 200"),
+      db.query("SELECT id, kind, name, phone, email, company, purpose, meet, people, vehicle, photo, in_at FROM gate_visitors WHERE out_at IS NULL AND (in_at AT TIME ZONE $1)::date = $2::date ORDER BY in_at DESC LIMIT 200", [TZ, today]), // inside = came in today; resets at midnight
       db.query("SELECT category, direction, COUNT(*)::int AS n FROM gate_stock WHERE (at AT TIME ZONE $1)::date = $2::date GROUP BY 1, 2", [TZ, today]),
       // Distributors / companies used before, to pick from instead of typing.
       db.query("SELECT party, MAX(at) AS last FROM gate_stock WHERE party IS NOT NULL AND at > NOW() - INTERVAL '180 days' GROUP BY party ORDER BY last DESC LIMIT 80"),
@@ -534,7 +534,7 @@ export function registerGateRoutes(app, { auth }) {
   app.get("/gate/visitors", auth, guard, handle("GATE VISITORS", async (req, res) => {
     const { from, to } = rangeOf(req.query);
     const { rows } = await db.query(
-      `SELECT * FROM gate_visitors WHERE (in_at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date OR out_at IS NULL ORDER BY in_at DESC LIMIT 2000`,
+      `SELECT * FROM gate_visitors WHERE (in_at AT TIME ZONE $1)::date BETWEEN $2::date AND $3::date ORDER BY in_at DESC LIMIT 2000`,
       [TZ, from, to]
     );
     res.json({ from, to, visitors: rows });
