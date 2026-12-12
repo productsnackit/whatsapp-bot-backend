@@ -90,8 +90,9 @@ const QUIET = (() => {
 })();
 let lastActivityAt = Date.now();
 app.use((req, res, next) => {
-  // "/" is only the health check, and "/me" is the dashboard asking who is logged in.
-  if (req.path !== "/" && req.path !== "/me") lastActivityAt = Date.now();
+  // "/" is only the health check, "/me" is the dashboard asking who is logged in, and
+  // "/gate/today" is the gate tablet refreshing itself (every 5 seconds).
+  if (req.path !== "/" && req.path !== "/me" && req.path !== "/gate/today") lastActivityAt = Date.now();
   next();
 });
 function isQuietNow() {
