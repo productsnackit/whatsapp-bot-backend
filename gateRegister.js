@@ -97,6 +97,7 @@ export async function ensureGateRegister(database) {
     ALTER TABLE gate_machines ALTER COLUMN serial DROP NOT NULL;
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS brand TEXT;
     ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS has_device BOOLEAN;
+    ALTER TABLE gate_machines ADD COLUMN IF NOT EXISTS vehicle TEXT;
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS employee_id TEXT;
     ALTER TABLE gate_staff ADD COLUMN IF NOT EXISTS team TEXT;
     CREATE UNIQUE INDEX IF NOT EXISTS gate_staff_employee ON gate_staff (employee_id) WHERE employee_id IS NOT NULL;
@@ -303,10 +304,10 @@ export async function gateWorkbook(from, to) {
       r.driver || "", r.driver_phone || "", r.doc_no || "", r.vehicle || "", r.staff || "", r.notes || "", (r.photos || []).join(" ")])];
   XLSX.utils.book_append_sheet(wb, sheetOf(goodsRows("stock")), "Stock");
   XLSX.utils.book_append_sheet(wb, sheetOf(goodsRows("return")), "Returns");
-  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "In / Out", "Asset", "Brand", "Device fitted", "Device / name", "Serial", "Vendor device ID", "Connection", "SIM number", "Company / location", "Brought / taken by", "Mobile", "Handled by", "Notes", "Photos"],
+  XLSX.utils.book_append_sheet(wb, sheetOf([["Date", "Time", "In / Out", "Asset", "Brand", "Device fitted", "Device / name", "Serial", "Vendor device ID", "Connection", "SIM number", "Company / location", "Vehicle", "Brought / taken by", "Mobile", "Handled by", "Notes", "Photos"],
     ...assets.rows.map((a) => [istDate(a.at), istTime(a.at), a.direction === "in" ? "Inward" : "Outward", ASSET[a.asset_type || "machine"], a.brand || "",
       a.has_device == null ? "" : a.has_device ? "Yes" : "No", a.device_name || a.vendor || "", a.serial || "", a.vendor_device_id || "",
-      a.connectivity === "sim" ? "SIM" : a.connectivity === "wifi" ? "Wi-Fi" : "", a.sim_number || "", a.company || "", a.person || "", a.person_phone || "", a.staff || "", a.notes || "", (a.photos || []).join(" ")])]), "Assets");
+      a.connectivity === "sim" ? "SIM" : a.connectivity === "wifi" ? "Wi-Fi" : "", a.sim_number || "", a.company || "", a.vehicle || "", a.person || "", a.person_phone || "", a.staff || "", a.notes || "", (a.photos || []).join(" ")])]), "Assets");
 
   // Distributors / companies: stock and returns per party.
   const parties = new Map();
@@ -516,8 +517,9 @@ export function registerGateRoutes(app, { auth }) {
       if (phone && phone.length !== 10) throw fail("Enter a 10-digit mobile number.");
       if (!text(b.company, 120)) throw fail("Which company are the samples from?");
     } else if (phone.length !== 10) throw fail("Enter the visitor's 10-digit phone number.");
-    // A photo for everyone except delivery people (optional for them).
-    const photo = kind === "delivery" && !b.photo ? null : await savePhoto(b.photo, "visitors");
+    // A photo for everyone; delivery people only for a courier / parcel (Blinkit, food… need none).
+    const courier = /courier/i.test(String(b.purpose || ""));
+    const photo = kind === "delivery" && !courier && !b.photo ? null : await savePhoto(b.photo, "visitors");
     const { rows } = await db.query(
       `INSERT INTO gate_visitors (name, phone, company, purpose, meet, people, vehicle, notes, photo, by, kind, email)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
@@ -610,16 +612,18 @@ export function registerGateRoutes(app, { auth }) {
       if (connectivity === "sim" && !simNumber) throw fail("Enter the SIM number.");
     }
     if (!company) throw fail(direction === "out" ? "Which company is it going to?" : "Which company is it coming from?");
+    const vehicle = text(b.vehicle, 20).toUpperCase();
+    if (!vehicle) throw fail("Enter the vehicle number.");
     if (personPhone && personPhone.length !== 10) throw fail("Enter a 10-digit mobile number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
     if (!shots.length) throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the machine.");
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `machine-${direction}`));
     const { rows } = await db.query(
-      `INSERT INTO gate_machines (direction, serial, vendor_device_id, vendor, connectivity, sim_number, company, person, person_phone, staff, notes, photos, by, brand, has_device)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING *`,
+      `INSERT INTO gate_machines (direction, serial, vendor_device_id, vendor, connectivity, sim_number, company, person, person_phone, staff, notes, photos, by, brand, has_device, vehicle)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
       [direction, serial, vendorDeviceId || null, vendor || null, connectivity || null, connectivity === "sim" ? simNumber : null, company,
-        text(b.person, 80) || null, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req), brand, hasDevice]
+        text(b.person, 80) || null, personPhone || null, text(b.staff, 80) || null, text(b.notes, 300) || null, JSON.stringify(photos), who(req), brand, hasDevice, vehicle]
     );
     res.json(rows[0]);
   }));
