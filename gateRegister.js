@@ -563,8 +563,10 @@ export function registerGateRoutes(app, { auth }) {
     if (driverPhone && driverPhone.length !== 10) throw fail("The delivery person's mobile must be 10 digits (or leave it empty).");
     if (!(cases > 0) && !items.length) throw fail("How many cases?");
     if (cases > 0 && !(amount > 0)) throw fail("Enter the amount value (₹) from the invoice.");
+    // Returns (in and out): the DC number is a must and photos are optional.
+    if (category === "return" && !text(b.doc_no, 60)) throw fail("Enter the DC number.");
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
-    if (!shots.length) throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the goods.");
+    if (!shots.length && category !== "return") throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the goods.");
     const photos = [];
     for (const shot of shots) photos.push(await savePhoto(shot, `${category}-${direction}`));
     const { rows } = await db.query(
