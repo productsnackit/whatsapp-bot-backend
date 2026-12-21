@@ -10,7 +10,7 @@
     The page looks like a shop: item photos (Setup → Items), a cart, quantities in the item's
     unit (pcs, kg…). No prices are shown to the company.
 ========================================================= */
-import { seedShopPantry } from "./shopPantry.js";
+import { seedShopLists } from "./shopPantry.js";
 import crypto from "crypto";
 import { saveOrderLines } from "./directSupply.js";
 import { displayName } from "./supplyParse.js";
@@ -36,9 +36,10 @@ export async function ensureSupplyOrderLink(database, { onChanged } = {}) {
     ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS image_url TEXT;
     ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS segment TEXT;
     ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS in_shop BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS shop_section TEXT;
   `);
-  // The pantry list (once): always shown in the company shop, priced or not.
-  await seedShopPantry(db).catch((err) => console.error("SHOP PANTRY ERROR:", err.message));
+  // The pantry and office supplies lists (once each): always shown in the company shop, priced or not.
+  await seedShopLists(db).catch((err) => console.error("SHOP PANTRY ERROR:", err.message));
 }
 
 async function companyByToken(token) {
@@ -94,7 +95,7 @@ export async function catalogFor(company) {
   const rounds = await openRounds();
   // Items: anything priced, or ordered by anyone in the last 4 months; this company's own items first.
   const { rows: items } = await db.query(
-    `SELECT p.id, p.name, p.unit, p.category, p.segment, p.image_url,
+    `SELECT p.id, p.name, p.unit, p.category, p.segment, p.image_url, p.shop_section,
             mine.last_qty, mine.last_unit, mine.times
      FROM supply_products p
      LEFT JOIN supply_company_prices cp ON cp.company_id = $1 AND cp.product_id = p.id AND cp.unit = p.unit
