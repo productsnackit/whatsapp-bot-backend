@@ -1,5 +1,5 @@
 /* =========================================================
-    COMPANY SHOP · PANTRY AND OFFICE SUPPLIES
+    COMPANY SHOP · PANTRY, FRUIT AND OFFICE SUPPLIES
     The lists Snackit sells to companies (Dec 2026), each added once to the items and shown in
     the company shop (/?shop and the order link) under its sub-category, in two sections:
     Pantry and Office Supplies (supply_products.shop_section). Items already known (same name)
@@ -26,6 +26,10 @@ export const PANTRY = [
   ["Tea", ["BROOKE BOND 3 ROSES TEA(500GMS)", "Kanan Devan tea powder 1kg", "RED LABEL NATURAL CARE(1KG)", "Tetley Ginger Zing 50 Bags", "TETLEY GREEN TEA (50 UNITS)", "TETLEY GREEN TEA CLASSIC (130GMS)", "TETLEY GREEN TEA LEMON & HONEY", "TETLEY LEMON TWIST (50 UNITS)", "TETLEY ORIGINAL TEA BAGS(170GMS)", "Twinnings Assam Tea 100 Bags", "Wagh Bakri Tea powder 1kg", "Wagh Bakri Tea Powder 500gm"]],
   ["Water & Beverages", ["KINLEY WATER BOTTLE (300ML)", "KINLEY WATER BOTTLE (500ML)", "Perrier Sparkling Water 330ml"]],
 ];
+
+// Fresh fruit (sold per kg), in the Pantry & Food section under "Fresh Fruit".
+export const FRUITS = [["Fresh Fruit", ["Apple", "Banana", "Elaichi Banana", "Pears", "Guava", "Muskmelon", "Watermelon", "Pineapple", "Pomegranate",
+  "Green Apple", "Mini/Baby Orange", "Citrus Orange", "Grapes (Season)", "Dragon Fruit", "Butter Fruit"]]];
 
 export const OFFICE = [
   ["Adhesives & Packaging", ["Brown Tape", "BUBBLE WRAP ROLL (10M)", "CAMLIN GUM (100ML)", "Cello Tape", "COURIER BAGS (PACK OF 50)", "DOUBLE-SIDED TAPE", "Fevi kwik", "FEVICOL MR (200G)", "Gift Wrapping", "Glue Stick", "MASKING TAPE 1 INCH", "PACKING TWINE / SUTLI", "Sling wrap", "TAPE DISPENSER"]],
@@ -71,7 +75,7 @@ async function seedList(db, flag, list, section, label) {
   for (const [category, names] of list) {
     for (const raw of names) {
       const fruit = category === "Fresh Fruit";
-      const name = fruit ? "Apple" : shopName(raw);
+      const name = raw === "Apple Fruit" ? "Apple" : shopName(raw);
       const key = cleanName(name);
       const id = byKey.get(key);
       if (id) {
@@ -95,4 +99,5 @@ async function seedList(db, flag, list, section, label) {
 export async function seedShopLists(db) {
   await seedList(db, "shop_pantry_v1", PANTRY, "pantry", "pantry");
   await seedList(db, "shop_office_v1", OFFICE, "office", "office supplies");
+  await seedList(db, "shop_fruits_v1", FRUITS, "pantry", "fruit");
 }
