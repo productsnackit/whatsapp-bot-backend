@@ -11,6 +11,7 @@
     unit (pcs, kg…). No prices are shown to the company.
 ========================================================= */
 import { seedShopLists } from "./shopPantry.js";
+import { CATEGORY_SQL, allows } from "./shopAccess.js";
 import crypto from "crypto";
 import { saveOrderLines } from "./directSupply.js";
 import { displayName } from "./supplyParse.js";
@@ -94,8 +95,9 @@ function tooMany(token) {
 export async function catalogFor(company) {
   const rounds = await openRounds();
   // Items: anything priced, or ordered by anyone in the last 4 months; this company's own items first.
+  // Only the categories this company may order (Direct Supply → Setup → Company shops).
   const { rows: items } = await db.query(
-    `SELECT p.id, p.name, p.unit, p.category, p.segment, p.image_url, p.shop_section,
+    `SELECT p.id, p.name, p.unit, p.category, p.segment, p.image_url, p.shop_section, ${CATEGORY_SQL} AS access_category,
             mine.last_qty, mine.last_unit, mine.times
      FROM supply_products p
      LEFT JOIN supply_company_prices cp ON cp.company_id = $1 AND cp.product_id = p.id AND cp.unit = p.unit
@@ -132,7 +134,7 @@ export async function catalogFor(company) {
     company: { name: company.name, contact_name: company.contact_name },
     seller: sellerName,
     rounds,
-    items: items.map((item) => ({ ...item, last_qty: item.last_qty == null ? null : Number(item.last_qty), usual: Number(item.times) > 0 })),
+    items: items.filter((item) => allows(company, item.access_category)).map(({ access_category, ...item }) => ({ ...item, last_qty: item.last_qty == null ? null : Number(item.last_qty), usual: Number(item.times) > 0 })),
     units: UNITS,
     sent: Object.fromEntries(mine.map((order) => [order.round_id, { note: order.note, submitted_by: order.submitted_by, at: order.created_at, lines: order.lines.map((line) => ({ ...line, qty: Number(line.qty) })) }])),
   };
@@ -143,7 +145,7 @@ export async function placeOrder(company, body, via = "order link") {
   const wanted = String(body?.round_id || body?.delivery_date || "");
   const round = (await openRounds()).find((item) => item.id === wanted || item.round_ids.includes(Number(wanted)));
   if (!round) return { status: 400, json: { error: "That delivery date is no longer taking orders. Please refresh the page." } };
-  const { rows: known } = await db.query("SELECT id, name, unit FROM supply_products");
+  const { rows: known } = await db.query(`SELECT p.id, p.name, p.unit, ${CATEGORY_SQL} AS access_category FROM supply_products p`);
   const byId = new Map(known.map((item) => [item.id, item]));
   const lines = [];
   for (const raw of (Array.isArray(body?.lines) ? body.lines : []).slice(0, 200)) {
@@ -151,6 +153,7 @@ export async function placeOrder(company, body, via = "order link") {
     if (!(amount > 0) || amount > 100000) continue;
     const unit = UNITS.includes(raw.unit) ? raw.unit : null;
     const item = raw.product_id ? byId.get(Number(raw.product_id)) : null;
+    if (item && !allows(company, item.access_category)) return { status: 400, json: { error: `${item.name} isn't available for ${company.name}. Please remove it from the cart.` } };
     if (item) lines.push({ product_id: item.id, name: item.name, qty: amount, unit: unit || item.unit });
     else if (String(raw.name || "").trim()) lines.push({ name: displayName(String(raw.name).slice(0, 120)), qty: amount, unit: unit || "pcs" });
   }

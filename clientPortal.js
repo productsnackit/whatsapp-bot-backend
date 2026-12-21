@@ -61,7 +61,7 @@ async function clientAuth(req, res, next) {
     const token = String(req.headers.authorization || "").replace(/^Bearer\s+/i, "");
     if (!/^c-[a-f0-9]{48}$/.test(token)) return res.status(401).json({ error: "Please log in again." });
     const { rows } = await db.query(
-      `SELECT u.id, u.name, u.username, u.phone, u.company_id, c.name AS company_name, c.contact_name, c.active AS company_active
+      `SELECT u.id, u.name, u.username, u.phone, u.company_id, c.name AS company_name, c.contact_name, c.active AS company_active, c.shop_categories
        FROM client_sessions s JOIN supply_client_users u ON u.id = s.user_id JOIN supply_companies c ON c.id = u.company_id
        WHERE s.token = $1 AND u.active = TRUE AND s.last_seen_at > NOW() - INTERVAL '${SESSION_DAYS} days'`,
       [token]
@@ -69,7 +69,7 @@ async function clientAuth(req, res, next) {
     const user = rows[0];
     if (!user || !user.company_active) return res.status(401).json({ error: "Please log in again." });
     db.query("UPDATE client_sessions SET last_seen_at = NOW() WHERE token = $1", [token]).catch(() => {});
-    req.client = { user, company: { id: user.company_id, name: user.company_name, contact_name: user.contact_name }, token };
+    req.client = { user, company: { id: user.company_id, name: user.company_name, contact_name: user.contact_name, shop_categories: user.shop_categories }, token };
     next();
   } catch (err) {
     console.log("CLIENT AUTH ERROR:", err.message);
@@ -154,6 +154,17 @@ export function registerClientPortalRoutes(app, { auth }) {
     if (!rows.length) return res.status(404).json({ error: "Login not found" });
     await db.query("DELETE FROM client_sessions WHERE user_id = $1", [req.params.id]);
     res.locals.activity = { section: "Direct Supply", action: `Reset the shop password for ${rows[0].name} (${rows[0].username})` };
+    res.json({ credentials: { username: rows[0].username, password } });
+  }));
+
+  // The dashboard sets a password of its own choice (at least 8 characters).
+  app.post("/supply/client-users/:id/set-password", auth, handle("CLIENT USER SET PASSWORD", async (req, res) => {
+    const password = String(req.body?.password || "");
+    if (password.length < 8) return res.status(400).json({ error: "The password needs at least 8 characters" });
+    const { rows } = await db.query("UPDATE supply_client_users SET password = $2 WHERE id = $1 RETURNING username, name", [req.params.id, hashPassword(password)]);
+    if (!rows.length) return res.status(404).json({ error: "Login not found" });
+    await db.query("DELETE FROM client_sessions WHERE user_id = $1", [req.params.id]);
+    res.locals.activity = { section: "Direct Supply", action: `Set a new shop password for ${rows[0].name} (${rows[0].username})` };
     res.json({ credentials: { username: rows[0].username, password } });
   }));
 

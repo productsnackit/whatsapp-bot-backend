@@ -50,6 +50,7 @@ import { ensureDirectSupply, registerDirectSupplyRoutes } from "./directSupply.j
 import { ensureSupplyBilling, registerSupplyBillingRoutes } from "./supplyBilling.js";
 import { ensureSupplyOrderLink, registerSupplyOrderLinkRoutes } from "./supplyOrderLink.js";
 import { ensureClientPortal, registerClientPortalRoutes } from "./clientPortal.js";
+import { ensureShopAccess, registerShopAccessRoutes } from "./shopAccess.js";
 import { ensureLocationTeams, registerLocationTeamRoutes, myLocations } from "./locationTeams.js";
 import { initSupplyReports, registerSupplyReportRoutes } from "./supplyReports.js";
 import { initSupplyWhatsApp, handleSupplyWhatsApp } from "./supplyWhatsApp.js";
@@ -3398,6 +3399,7 @@ registerDirectSupplyRoutes(app, { auth });
 registerSupplyBillingRoutes(app, { auth });
 registerSupplyOrderLinkRoutes(app, { auth });
 registerClientPortalRoutes(app, { auth });
+registerShopAccessRoutes(app, { auth });
 registerLocationTeamRoutes(app, { auth });
 registerSupplyReportRoutes(app, { auth });
 registerSupplyBuyerRoutes(app, { auth });
@@ -4985,6 +4987,7 @@ try {
   await ensureSupplyBilling(db).catch((err) => console.error("SUPPLY BILLING SETUP ERROR:", err.message));
   await ensureSupplyOrderLink(db, { onChanged: () => io.emit("supply-changed") }).catch((err) => console.error("SUPPLY ORDER LINK SETUP ERROR:", err.message));
   await ensureClientPortal(db).catch((err) => console.error("CLIENT PORTAL SETUP ERROR:", err.message));
+  await ensureShopAccess(db).catch((err) => console.error("SHOP ACCESS SETUP ERROR:", err.message));
   await ensureLocationTeams(db).catch((err) => console.error("LOCATION TEAMS SETUP ERROR:", err.message));
   initSupplyReports(db);
   initSupplyAnalytics(db);
