@@ -10,6 +10,7 @@
     The page looks like a shop: item photos (Setup → Items), a cart, quantities in the item's
     unit (pcs, kg…). No prices are shown to the company.
 ========================================================= */
+import { seedShopPantry } from "./shopPantry.js";
 import crypto from "crypto";
 import { saveOrderLines } from "./directSupply.js";
 import { displayName } from "./supplyParse.js";
@@ -33,7 +34,11 @@ export async function ensureSupplyOrderLink(database, { onChanged } = {}) {
       ADD COLUMN IF NOT EXISTS order_link_on BOOLEAN NOT NULL DEFAULT TRUE;
     ALTER TABLE supply_orders ADD COLUMN IF NOT EXISTS submitted_by TEXT, ADD COLUMN IF NOT EXISTS note TEXT;
     ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS image_url TEXT;
+    ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS segment TEXT;
+    ALTER TABLE supply_products ADD COLUMN IF NOT EXISTS in_shop BOOLEAN NOT NULL DEFAULT FALSE;
   `);
+  // The pantry list (once): always shown in the company shop, priced or not.
+  await seedShopPantry(db).catch((err) => console.error("SHOP PANTRY ERROR:", err.message));
 }
 
 async function companyByToken(token) {
@@ -97,7 +102,7 @@ export async function catalogFor(company) {
        SELECT (ARRAY_AGG(l.qty ORDER BY l.created_at DESC))[1] AS last_qty, (ARRAY_AGG(l.unit ORDER BY l.created_at DESC))[1] AS last_unit, COUNT(*)::int AS times
        FROM supply_lines l WHERE l.company_id = $1 AND l.product_id = p.id
      ) mine ON TRUE
-     WHERE p.sell_price IS NOT NULL OR cp.price IS NOT NULL
+     WHERE p.in_shop OR p.sell_price IS NOT NULL OR cp.price IS NOT NULL
         OR EXISTS (SELECT 1 FROM supply_lines l2 WHERE l2.product_id = p.id AND l2.created_at > NOW() - INTERVAL '120 days')
      ORDER BY (mine.times IS NOT NULL AND mine.times > 0) DESC, p.category NULLS LAST, p.name`,
     [company.id]
