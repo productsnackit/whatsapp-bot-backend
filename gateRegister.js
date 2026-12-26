@@ -557,13 +557,13 @@ export function registerGateRoutes(app, { auth }) {
     const driver = text(b.driver, 80);
     const driverPhone = String(b.driver_phone || "").replace(/\D/g, "").slice(-10);
     const cases = Math.round(Number(b.cases) || 0);
-    const amount = b.amount === "" || b.amount == null ? null : Math.round(Number(String(b.amount).replace(/[^\d.]/g, "")) * 100) / 100;
+    const amount = b.amount === "" || b.amount == null || !(Number(String(b.amount).replace(/[^\d.]/g, "")) > 0) ? null : Math.round(Number(String(b.amount).replace(/[^\d.]/g, "")) * 100) / 100;
     if (!party) throw fail(direction === "in" ? "Which distributor / company is it from?" : "Which distributor / company is it going to?");
     if (!driver) throw fail("Enter the delivery person's name.");
     if (driverPhone && driverPhone.length !== 10) throw fail("The delivery person's mobile must be 10 digits (or leave it empty).");
     if (!(cases > 0) && !items.length) throw fail("How many cases?");
-    if (cases > 0 && !(amount > 0)) throw fail("Enter the amount value (₹) from the invoice.");
-    // Returns (in and out): photos and the DC / invoice number are optional.
+    if (cases > 0 && !(amount > 0) && category !== "return") throw fail("Enter the amount value (₹) from the invoice.");
+    // Returns (in and out): photos, the DC / invoice number and the amount are optional.
     const shots = (Array.isArray(b.photos) ? b.photos : []).filter(Boolean).slice(0, 3);
     if (!shots.length && category !== "return") throw fail(direction === "in" ? "Please take a photo of the invoice / DC." : "Please take a photo of the goods.");
     const photos = [];
