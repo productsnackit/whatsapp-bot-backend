@@ -764,6 +764,21 @@ export async function saveClosing({ locationId, at, day, lines, by, source, file
   return rows[0];
 }
 
+/* DCs dated before a closing stock (and after the closing stock before it, if any) are taken as
+   already inside that count. For a location's first closing stock that is usually a mistake in
+   the date (an opening stock saved with today's date), so the page warns about it. */
+export async function dcsCoveredBy(locationId, at) {
+  const { rows: prev } = await db.query("SELECT MAX(at) AS at FROM stock_closings WHERE location_id = $1 AND at < $2", [locationId, at]);
+  const from = prev[0]?.at || null;
+  const { rows } = await db.query(
+    `SELECT ref, dc_date::text AS day, units::float AS units FROM stock_dcs
+     WHERE location_id = $1 AND status = 'added' AND COALESCE(dc_at, created_at) <= $2 AND ($3::timestamptz IS NULL OR COALESCE(dc_at, created_at) > $3)
+     ORDER BY COALESCE(dc_at, created_at)`,
+    [locationId, at, from]
+  );
+  return { first: !from, dcs: rows, units: rows.reduce((sum, row) => sum + Number(row.units || 0), 0) };
+}
+
 /* ---------- Working out the stock ---------- */
 async function stockFor(locationIds = null) {
   const list = (await locations()).filter((location) => !locationIds || locationIds.includes(location.id));
@@ -1024,15 +1039,18 @@ export function registerLocationStockRoutes(app, { auth }) {
     if (at > new Date()) return res.status(400).json({ error: "The closing stock time can't be in the future" });
     const by = who(req.user);
     const places = [...new Set([...totals.values()].map((total) => total.locationId))];
+    const covered = [];
     for (const place of places) {
       const lines = [...totals.values()].filter((total) => total.locationId === place)
         .map((total) => ({ itemId: total.itemId, name: total.raw, qty: total.qty, expired: total.expired, mrp: prices.get(total.itemId) ?? null }));
       await saveClosing({ locationId: place, at, day, lines, by, source: "upload", fileName: req.body?.file?.name || null, mrpIsSheet: true });
+      const info = await dcsCoveredBy(place, at);
+      if (info.first && info.dcs.length) covered.push({ location_id: place, ...info });
     }
     const names = list.filter((location) => places.includes(location.id)).map((location) => location.name);
     res.locals.activity = { section: "Refills", action: `Uploaded closing stock for ${names.join(", ") || "no location"} (${totals.size} items)` };
     res.json({
-      saved: [...totals.values()].filter((total) => total.qty > 0).length, rows: rows.length, date: day, time: time.slice(0, 5), locations: places.length, location_names: names, unmatched: [...unmatched],
+      covered, saved: [...totals.values()].filter((total) => total.qty > 0).length, rows: rows.length, date: day, time: time.slice(0, 5), locations: places.length, location_names: names, unmatched: [...unmatched],
       units: [...totals.values()].reduce((sum, total) => sum + Math.max(0, total.qty - total.expired), 0),
       expired: [...totals.values()].reduce((sum, total) => sum + total.expired, 0),
     });
@@ -1220,7 +1238,7 @@ export function registerLocationStockRoutes(app, { auth }) {
     if (!merged.size) return res.status(400).json({ error: "Enter the quantity of at least one product" });
     const closing = await saveClosing({ locationId, at, day, lines: [...merged.values()], by: who(req.user), source: "page", note: String(req.body?.note || "").slice(0, 300) || null });
     res.locals.activity = { section: "Refills", action: `Closing stock for ${location.name} on ${day} (${merged.size} products)` };
-    res.json({ ...closing, location_name: location.name });
+    res.json({ ...closing, location_name: location.name, covered: await dcsCoveredBy(locationId, at) });
   }));
 
   app.get("/locstock/closings", auth, guard, handle("LOCSTOCK CLOSINGS", async (req, res) => {
@@ -1231,6 +1249,34 @@ export function registerLocationStockRoutes(app, { auth }) {
       [locationId]
     );
     res.json(rows);
+  }));
+
+  // Admin only: change when a closing stock was taken (e.g. an opening stock saved with today's
+  // date). Its count moves with it; another closing stock of that location on the new day is refused.
+  app.patch("/locstock/closings/:id", auth, guard, handle("LOCSTOCK CLOSING DATE", async (req, res) => {
+    if (!(req.user?.isAdmin || req.user?.role === "admin")) return res.status(403).json({ error: "Only an admin can change a closing stock's date" });
+    const day = String(req.body?.date || "");
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return res.status(400).json({ error: "Choose the date" });
+    const time = /^([01]\d|2[0-3]):[0-5]\d$/.test(String(req.body?.time || "")) ? `${req.body.time}:00` : "23:59:59";
+    const at = new Date(`${day}T${time}+05:30`);
+    if (Number.isNaN(at.getTime())) return res.status(400).json({ error: "Choose the date" });
+    if (at > new Date(Date.now() + 5 * 60000)) return res.status(400).json({ error: "The closing stock time can't be in the future" });
+    const { rows } = await db.query("SELECT id, location_id, at FROM stock_closings WHERE id = $1", [req.params.id]);
+    const closing = rows[0];
+    if (!closing) return res.status(404).json({ error: "Not found" });
+    const dayStart = new Date(`${day}T00:00:00+05:30`);
+    const { rows: clash } = await db.query(
+      "SELECT 1 FROM stock_closings WHERE location_id = $1 AND id <> $2 AND at >= $3 AND at < $4",
+      [closing.location_id, closing.id, dayStart, new Date(dayStart.getTime() + 24 * 3600 * 1000)]
+    );
+    if (clash.length) return res.status(400).json({ error: "This location already has a closing stock on that day. Delete one of them first." });
+    await db.query("UPDATE stock_moves SET at = $3 WHERE location_id = $1 AND kind = 'count' AND ref LIKE 'warehouse%' AND at = $2", [closing.location_id, closing.at, at]);
+    await db.query("UPDATE stock_moves SET ref = regexp_replace(ref, '^warehouse \\d{4}-\\d{2}-\\d{2}', 'warehouse ' || $3) WHERE location_id = $1 AND kind = 'count' AND ref LIKE 'warehouse%' AND at = $2", [closing.location_id, at, day]);
+    const { rows: updated } = await db.query("UPDATE stock_closings SET at = $2, day = $3 WHERE id = $1 RETURNING id, at, day::text AS day, location_id", [closing.id, at, day]);
+    changed();
+    const { rows: place } = await db.query("SELECT name FROM audit_locations WHERE id = $1", [closing.location_id]);
+    res.locals.activity = { section: "Refills", action: `Changed the closing stock date of ${place[0]?.name || "a location"} to ${day}${req.body?.time ? ` ${req.body.time}` : ""}` };
+    res.json({ ...updated[0], covered: await dcsCoveredBy(closing.location_id, at) });
   }));
 
   // Admin only: delete a closing stock (its count leaves Live Stock; the one before it, if any,
