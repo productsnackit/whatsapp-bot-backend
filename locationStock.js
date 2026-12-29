@@ -726,9 +726,12 @@ async function productsPage() {
 // for the same day or a later one (e.g. one entered with the wrong date). lines: [{ itemId, name,
 // qty, expired, mrp }] — qty counted (expired included), expired not counted as stock.
 export async function saveClosing({ locationId, at, day, lines, by, source, fileName = null, note = null, mrpIsSheet = false }) {
+  // A new closing stock replaces only that location's closing stock of the same day; later days'
+  // closing stocks stay (re-uploading an older count must not wipe newer ones).
   const dayStart = new Date(`${day}T00:00:00+05:30`);
-  await db.query("DELETE FROM stock_moves WHERE kind = 'count' AND ref LIKE 'warehouse%' AND location_id = $1 AND at >= $2", [locationId, dayStart]);
-  await db.query("DELETE FROM stock_closings WHERE location_id = $1 AND at >= $2", [locationId, dayStart]);
+  const dayEnd = new Date(dayStart.getTime() + 24 * 3600 * 1000);
+  await db.query("DELETE FROM stock_moves WHERE kind = 'count' AND ref LIKE 'warehouse%' AND location_id = $1 AND at >= $2 AND at < $3", [locationId, dayStart, dayEnd]);
+  await db.query("DELETE FROM stock_closings WHERE location_id = $1 AND at >= $2 AND at < $3", [locationId, dayStart, dayEnd]);
   const list = await items();
   const priceOf = new Map(list.map((item) => [item.id, item]));
   const saved = [];
