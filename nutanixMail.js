@@ -3,7 +3,7 @@
     vNetra emails its scheduled reports (Transactions Log CSV, Sales By Machine / Sales By
     Product PDF or Excel) every day. Every 30 minutes (not in the 12–7am quiet hours) the server
     looks at the last 3 days of the inbox, takes each report attachment it hasn't taken before and
-    feeds it to the Nutanix dashboard exactly like "⬆ Upload Wendor report". Emails are only read,
+    feeds it to the Nutanix dashboard exactly like "⬆ Upload report". Emails are only read,
     never changed or deleted.
 
     Render env vars (never typed in chat):
@@ -56,7 +56,7 @@ function attachmentsOf(node, out = []) {
 }
 
 /* One look at the inbox. Returns { checked, imported: [...], skipped, errors: [...] }. */
-export async function checkNutanixMail({ by = "Email (vNetra)", makeClient = null } = {}) {
+export async function checkNutanixMail({ by = "Email", makeClient = null } = {}) {
   if (!db || (!mailConfigured() && !makeClient)) return { configured: false };
   if (running) return { busy: true };
   running = true;
@@ -153,7 +153,7 @@ export function registerNutanixMailRoutes(app, { auth }) {
       const result = await checkNutanixMail({ by: `Email (checked by ${req.user?.name || req.user?.username || "staff"})` });
       if (result.busy) return res.status(409).json({ error: "Already checking the email — try again in a minute." });
       if (result.error) return res.status(400).json({ error: result.error });
-      if (result.imported.length) res.locals.activity = { section: "Nutanix", action: `Loaded ${result.imported.length} vNetra report(s) from email` };
+      if (result.imported.length) res.locals.activity = { section: "Nutanix", action: `Loaded ${result.imported.length} report(s) from email` };
       res.json({ ...result, status: await nutanixMailStatus() });
     } catch (err) {
       console.log("NUTANIX MAIL CHECK ERROR:", err.message);

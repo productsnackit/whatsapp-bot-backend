@@ -475,7 +475,7 @@ export async function importNutanixReport({ base64, fileName, by, gzip }) {
 
 async function importTransactions({ buffer, fileName, by }) {
   const rows = readRows(buffer);
-  if (!rows.length) throw new Error("This doesn't look like a Wendor transactions report (it needs Date, Machine ID and Product Name columns).");
+  if (!rows.length) throw new Error("This doesn't look like a transactions report (it needs Date, Machine ID and Product Name columns).");
   // A report of the whole organisation: keep only Nutanix's machines when it names them.
   const named = rows.some((row) => /nutanix/i.test(String(row.machine || "")));
   const groups = new Map();
