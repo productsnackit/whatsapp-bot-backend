@@ -35,6 +35,7 @@ import { ensureMachineStock, registerMachineStockRoutes } from "./machineStock.j
 import { ensureLocationStock, registerLocationStockRoutes, handleStockDcWhatsApp } from "./locationStock.js";
 import { ensureSalesData, registerSalesDataRoutes } from "./salesData.js";
 import { ensureNutanix, registerNutanixRoutes } from "./nutanixDashboard.js";
+import { ensureNutanixMail, registerNutanixMailRoutes, checkNutanixMail, mailConfigured } from "./nutanixMail.js";
 import { ensureGateRegister, registerGateRoutes, cleanGatePhotos } from "./gateRegister.js";
 import { initSupplyAnalytics, registerSupplyAnalyticsRoutes } from "./supplyAnalytics.js";
 import { registerFindingsRoutes, handleFindingWhatsApp } from "./findingsRoutes.js";
@@ -3408,6 +3409,7 @@ registerMachineStockRoutes(app, { auth });
 registerLocationStockRoutes(app, { auth });
 registerSalesDataRoutes(app, { auth });
 registerNutanixRoutes(app, { auth });
+registerNutanixMailRoutes(app, { auth });
 registerGateRoutes(app, { auth });
 registerSupplyAnalyticsRoutes(app, { auth });
 registerSupplyChallanRoutes(app, { auth });
@@ -4997,6 +4999,12 @@ try {
   ensureSalesData(db);
   // Nutanix dashboard: Nutanix's machines on their own, from the Wendor reports uploaded there.
   await ensureNutanix(db).catch((err) => console.error("NUTANIX SETUP ERROR:", err.message));
+  // vNetra's daily report emails → the Nutanix dashboard (only when the Gmail env vars are set).
+  await ensureNutanixMail(db).catch((err) => console.error("NUTANIX MAIL SETUP ERROR:", err.message));
+  if (mailConfigured()) {
+    setTimeout(() => checkNutanixMail().catch((err) => console.log("NUTANIX MAIL ERROR:", err.message)), 60 * 1000);
+    setInterval(unlessQuiet(() => checkNutanixMail().catch((err) => console.log("NUTANIX MAIL ERROR:", err.message))), 30 * 60 * 1000);
+  }
   // Gate register (the tablet): attendance, visitors, stock inward / outward; photos kept 90 days.
   await ensureGateRegister(db).catch((err) => console.error("GATE REGISTER SETUP ERROR:", err.message));
   setTimeout(cleanGatePhotos, 7 * 60 * 1000);

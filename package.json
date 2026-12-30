@@ -17,6 +17,7 @@
     "cors": "^2.8.6",
     "dotenv": "^16.6.1",
     "express": "^4.22.2",
+    "imapflow": "^1.7.8",
     "ioredis": "^5.11.0",
     "multer": "^2.0.2",
     "pdfjs-dist": "^4.10.38",
