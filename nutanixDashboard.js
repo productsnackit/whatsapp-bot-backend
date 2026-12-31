@@ -609,9 +609,24 @@ export async function importNutanixReport({ base64, fileName, by, gzip, hint = "
 
 async function importTransactions({ buffer, fileName, by }) {
   // First look: how many rows, and whether the report names Nutanix's machines.
+  // A machine counts as Nutanix's when any of its rows names Nutanix, or it's already on the dashboard
+  // (some rows come with the machine name left blank, "-").
   let count = 0;
   let named = false;
-  for (const row of eachRow(buffer)) { count += 1; if (!named && /nutanix/i.test(String(row.machine || ""))) named = true; }
+  const nutanixIds = new Set();
+  const nameOf = new Map();
+  const realName = (value) => { const text = String(value ?? "").trim(); return /^[-–\s]*$/.test(text) ? "" : text; };
+  for (const row of eachRow(buffer)) {
+    count += 1;
+    const id = String(row.machineId ?? "").trim();
+    const name = realName(row.machine);
+    if (name && id) nameOf.set(id, name);
+    if (/nutanix/i.test(name)) { named = true; nutanixIds.add(id); }
+  }
+  if (named) {
+    const { rows: known } = await db.query("SELECT machine_id FROM nutanix_machines");
+    for (const m of known) nutanixIds.add(m.machine_id);
+  }
   if (!count) throw new Error("This doesn't look like a transactions report (it needs Date, Machine ID and Product Name columns).");
   // A report of the whole organisation: keep only Nutanix's machines when it names them.
   const groups = new Map();
@@ -625,7 +640,7 @@ async function importTransactions({ buffer, fileName, by }) {
     const product = String(row.product ?? "").replace(/\s+/g, " ").trim();
     const when = whenOf(row.date, row.time);
     if (!machineId || !product || !when) { skipped += 1; continue; }
-    if (named && !/nutanix/i.test(String(row.machine || ""))) { skipped += 1; continue; }
+    if (named && !nutanixIds.has(machineId)) { skipped += 1; continue; }
     const status = `${row.status ?? ""} ${row.comment ?? ""}`;
     if (row.paid != null && row.paid !== "" && !/success|paid|captured/i.test(String(row.paid))) { skipped += 1; continue; }
     if (/refund|cancel/i.test(status) && !/success/i.test(status)) { skipped += 1; continue; }
@@ -639,7 +654,7 @@ async function importTransactions({ buffer, fileName, by }) {
     const method = methodOf(row.pay);
     const qty = Math.max(1, Math.round(Number(row.qty) || 1));
     const amount = Number(String(row.amount ?? "").replace(/[₹,\s]/g, "")) || 0;
-    machines.set(machineId, String(row.machine || "").trim() || machines.get(machineId) || machineId);
+    machines.set(machineId, nameOf.get(machineId) || machines.get(machineId) || machineId);
     days.add(when.day);
     const key = `${when.day}|${machineId}|${when.hour}|${product}|${pay}|${method}|${ok}`;
     const group = groups.get(key) || { day: when.day, machine_id: machineId, hour: when.hour, product, pay, method, ok, qty: 0, amount: 0, orders: new Set(), lines: 0 };
