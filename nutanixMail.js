@@ -15,7 +15,6 @@ import crypto from "crypto";
 import { ImapFlow } from "imapflow";
 import XLSX from "xlsx";
 import { importNutanixReport } from "./nutanixDashboard.js";
-import { hasPage } from "./accessControl.js";
 
 let db = null;
 let running = false;
@@ -296,7 +295,8 @@ export async function nutanixMailStatus() {
 }
 
 export function registerNutanixMailRoutes(app, { auth }) {
-  const guard = (req, res, next) => (hasPage(req.user, "nutanix") ? next() : res.status(403).json({ error: "No access to the Nutanix dashboard" }));
+  // The report email (status, files, checking) is for the owner only, never for the people the dashboard is shared with.
+  const guard = (req, res, next) => (req.user?.isAdmin ? next() : res.status(403).json({ error: "Only the owner can see this" }));
   app.get("/nutanix/mail", auth, guard, async (req, res) => {
     try { res.json(await nutanixMailStatus()); } catch (err) { console.log("NUTANIX MAIL STATUS ERROR:", err.message); res.status(500).json({ error: "Server error" }); }
   });

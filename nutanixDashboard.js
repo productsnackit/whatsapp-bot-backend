@@ -1010,16 +1010,19 @@ export function nutanixChanged() {
 
 export function registerNutanixRoutes(app, { auth }) {
   const guard = (req, res, next) => (hasPage(req.user, "nutanix") ? next() : res.status(403).json({ error: "No access to the Nutanix dashboard" }));
+  const ownerOnly = (req, res, next) => (req.user?.isAdmin ? next() : res.status(403).json({ error: "Only the owner can change this" }));
   const handle = (label, fn) => async (req, res) => {
     try { await fn(req, res); } catch (err) { console.log(`${label} ERROR:`, err.message); res.status(err.expose ? 400 : 500).json({ error: err.expose ? err.message : "Server error" }); }
   };
 
   app.get("/nutanix/overview", auth, guard, handle("NUTANIX", async (req, res) => {
     const clean = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v || "") ? v : "");
-    res.json(await cachedPage(clean(req.query.from), clean(req.query.to)));
+    const page = await cachedPage(clean(req.query.from), clean(req.query.to));
+    // Uploads, the check against the summary report and settings are for the owner only.
+    res.json(req.user?.isAdmin ? { ...page, manage: true } : { ...page, check: null, uploads: [], manage: false });
   }));
 
-  app.post("/nutanix/upload", auth, guard, handle("NUTANIX UPLOAD", async (req, res) => {
+  app.post("/nutanix/upload", auth, guard, ownerOnly, handle("NUTANIX UPLOAD", async (req, res) => {
     try {
       const result = await importNutanixReport({ base64: req.body?.file?.data, fileName: req.body?.file?.name, gzip: req.body?.file?.gzip, by: req.user?.name || req.user?.username });
       res.locals.activity = { section: "Nutanix", action: `Uploaded Nutanix ${result.report === "sales_by_product" ? "sales by product" : result.report === "sales_by_machine" ? "sales by machine" : "sales"} ${result.day_from} to ${result.day_to} (${result.sold} items sold)` };
@@ -1032,7 +1035,7 @@ export function registerNutanixRoutes(app, { auth }) {
   }));
 
   // Beverage / snack for a product whose name doesn't say it ("auto" goes back to the name).
-  app.patch("/nutanix/products/:key", auth, guard, handle("NUTANIX PRODUCT", async (req, res) => {
+  app.patch("/nutanix/products/:key", auth, guard, ownerOnly, handle("NUTANIX PRODUCT", async (req, res) => {
     const key = productKey(req.params.key);
     if (["beverage", "snack"].includes(req.body?.kind)) {
       await db.query("INSERT INTO nutanix_product_kinds (product_key, kind) VALUES ($1, $2) ON CONFLICT (product_key) DO UPDATE SET kind = EXCLUDED.kind", [key, req.body.kind]);
@@ -1044,7 +1047,7 @@ export function registerNutanixRoutes(app, { auth }) {
   }));
 
   // Beverage / snack for a machine whose name doesn't say it.
-  app.patch("/nutanix/machines/:id", auth, guard, handle("NUTANIX MACHINE", async (req, res) => {
+  app.patch("/nutanix/machines/:id", auth, guard, ownerOnly, handle("NUTANIX MACHINE", async (req, res) => {
     const kind = ["beverage", "snack", "combo"].includes(req.body?.kind) ? req.body.kind : null;
     await db.query("UPDATE nutanix_machines SET kind = $2 WHERE machine_id = $1", [req.params.id, kind]);
     nutanixChanged();
