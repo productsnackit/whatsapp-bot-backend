@@ -567,7 +567,11 @@ function asUtf8(buffer) {
 }
 
 // hint: words from the email (subject, text) that can carry the report's dates.
-export async function importNutanixReport({ base64, fileName, by, gzip, hint = "" }) {
+export async function importNutanixReport(args) {
+  try { return await importReport(args); } finally { nutanixChanged(); }
+}
+
+async function importReport({ base64, fileName, by, gzip, hint = "" }) {
   let buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
   // Big CSVs come compressed from the browser.
   if (gzip || (buffer[0] === 0x1f && buffer[1] === 0x8b)) buffer = zlib.gunzipSync(buffer);
@@ -941,7 +945,8 @@ async function summary() {
   const yesterday = addDays(today, -1);
   const end = lastRow[0].last && lastRow[0].last < yesterday ? lastRow[0].last : yesterday;
   const out = {};
-  for (const [key, length] of [["daily", 1], ["weekly", 7], ["monthly", 30]]) {
+  // The three periods at once (not one after another).
+  await Promise.all([["daily", 1], ["weekly", 7], ["monthly", 30]].map(async ([key, length]) => {
     const from = addDays(end, -(length - 1));
     const prevFrom = addDays(from, -length);
     const prevTo = addDays(from, -1);
@@ -961,8 +966,46 @@ async function summary() {
       product: topProduct.rows[0] ? { name: topProduct.rows[0].product, qty: topProduct.rows[0].qty } : null,
       peak_hour: hour.rows[0] ? hour.rows[0].hour : null,
     };
-  }
+  }));
   return out;
+}
+
+/* ---------- Kept in memory ---------- */
+// The page's numbers for a date range are worked out once and kept until a report is loaded or a
+// machine / product setting changes; then the ranges people looked at last are worked out again
+// straight away, so the next visit opens at once.
+const pageCache = new Map();
+const recentRanges = [];
+async function buildPage(from, to) {
+  const [data, strip, uploads] = await Promise.all([
+    overview({ from, to }),
+    summary(),
+    db.query("SELECT id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float FROM nutanix_uploads ORDER BY uploaded_at DESC LIMIT 5").then((r) => r.rows),
+  ]);
+  return { ...data, summary: strip, uploads };
+}
+function cachedPage(from = "", to = "") {
+  const key = `${from}|${to}|${istDay()}`;
+  let hit = pageCache.get(key);
+  if (!hit) {
+    hit = buildPage(from, to);
+    pageCache.set(key, hit);
+    hit.catch(() => { if (pageCache.get(key) === hit) pageCache.delete(key); });
+    while (pageCache.size > 40) pageCache.delete(pageCache.keys().next().value);
+  }
+  const at = recentRanges.findIndex((r) => r.from === from && r.to === to);
+  if (at >= 0) recentRanges.splice(at, 1);
+  recentRanges.unshift({ from, to });
+  recentRanges.length = Math.min(recentRanges.length, 4);
+  return hit;
+}
+let warmTimer = null;
+export function nutanixChanged() {
+  pageCache.clear();
+  clearTimeout(warmTimer);
+  warmTimer = setTimeout(() => {
+    for (const r of recentRanges.slice()) cachedPage(r.from, r.to).catch(() => {});
+  }, 1500);
 }
 
 export function registerNutanixRoutes(app, { auth }) {
@@ -972,12 +1015,8 @@ export function registerNutanixRoutes(app, { auth }) {
   };
 
   app.get("/nutanix/overview", auth, guard, handle("NUTANIX", async (req, res) => {
-    const [data, strip, uploads] = await Promise.all([
-      overview({ from: req.query.from, to: req.query.to }),
-      summary(),
-      db.query("SELECT id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float FROM nutanix_uploads ORDER BY uploaded_at DESC LIMIT 5").then((r) => r.rows),
-    ]);
-    res.json({ ...data, summary: strip, uploads });
+    const clean = (v) => (/^\d{4}-\d{2}-\d{2}$/.test(v || "") ? v : "");
+    res.json(await cachedPage(clean(req.query.from), clean(req.query.to)));
   }));
 
   app.post("/nutanix/upload", auth, guard, handle("NUTANIX UPLOAD", async (req, res) => {
@@ -1000,6 +1039,7 @@ export function registerNutanixRoutes(app, { auth }) {
     } else {
       await db.query("DELETE FROM nutanix_product_kinds WHERE product_key = $1", [key]);
     }
+    nutanixChanged();
     res.json({ ok: true });
   }));
 
@@ -1007,6 +1047,7 @@ export function registerNutanixRoutes(app, { auth }) {
   app.patch("/nutanix/machines/:id", auth, guard, handle("NUTANIX MACHINE", async (req, res) => {
     const kind = ["beverage", "snack", "combo"].includes(req.body?.kind) ? req.body.kind : null;
     await db.query("UPDATE nutanix_machines SET kind = $2 WHERE machine_id = $1", [req.params.id, kind]);
+    nutanixChanged();
     res.json({ ok: true });
   }));
 }
