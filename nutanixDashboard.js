@@ -107,34 +107,50 @@ const kindOfProduct = (name) => {
 };
 
 /* ---------- Reading the report ---------- */
-// Wendor's transactions report: a header row with Machine ID and Product Name, then one row per item.
-// A CSV file read as plain text (Wendor's Transactions Log is ~17 MB a month: lighter than a workbook).
-function csvGrid(text) {
-  const grid = [];
-  let row = [];
-  let cell = "";
-  let quoted = false;
-  for (let i = 0; i < text.length; i += 1) {
-    const ch = text[i];
-    if (quoted) {
-      if (ch === '"') { if (text[i + 1] === '"') { cell += '"'; i += 1; } else quoted = false; }
-      else cell += ch;
-    } else if (ch === '"') quoted = true;
-    else if (ch === ",") { row.push(cell); cell = ""; }
-    else if (ch === "\n" || ch === "\r") {
-      if (ch === "\r" && text[i + 1] === "\n") i += 1;
-      row.push(cell); grid.push(row); row = []; cell = "";
-    } else cell += ch;
+// One CSV row at a time (cells are cut out of the text, not built letter by letter): a month's log is ~20 MB, so nothing big is kept.
+function* csvRows(text) {
+  const n = text.length;
+  let i = 0;
+  while (i < n) {
+    const row = [];
+    for (;;) {
+      let cell;
+      if (text[i] === '"') {
+        let j = i + 1;
+        let parts = "";
+        for (;;) {
+          const q = text.indexOf('"', j);
+          if (q < 0) { parts += text.slice(j); j = n; break; }
+          if (text[q + 1] === '"') { parts += text.slice(j, q + 1); j = q + 2; continue; }
+          parts += text.slice(j, q); j = q + 1; break;
+        }
+        // Anything after the closing quote up to the comma (like ="230083").
+        let k = j;
+        while (k < n && text[k] !== "," && text[k] !== "\n" && text[k] !== "\r") k += 1;
+        cell = parts + text.slice(j, k);
+        i = k;
+      } else {
+        let k = i;
+        while (k < n && text[k] !== "," && text[k] !== "\n" && text[k] !== "\r") k += 1;
+        cell = text.slice(i, k);
+        i = k;
+      }
+      row.push(cell);
+      if (i >= n) break;
+      if (text[i] === ",") { i += 1; if (i >= n) { row.push(""); break; } continue; }
+      if (text[i] === "\r" && text[i + 1] === "\n") i += 2; else i += 1;
+      break;
+    }
+    yield row;
   }
-  if (cell || row.length) { row.push(cell); grid.push(row); }
-  return grid;
 }
 
 // Wendor's transactions report: a header row with Machine ID and Product Name, then one row per item.
-function readRows(buffer) {
+// Rows are handed out one by one, so even a big month never sits in memory as a whole.
+function* eachRow(buffer) {
   const isCsv = !(buffer[0] === 0x50 && buffer[1] === 0x4b) && !(buffer[0] === 0xd0 && buffer[1] === 0xcf);
   const grids = [];
-  if (isCsv) grids.push(csvGrid(buffer.toString("utf8").replace(/^﻿/, "")));
+  if (isCsv) grids.push(csvRows(buffer.toString("utf8").replace(/^\uFEFF/, "")));
   else {
     const workbook = XLSX.read(buffer, { type: "buffer", dense: true, cellFormula: false, cellHTML: false, cellStyles: false, cellText: false, cellDates: false });
     for (const name of workbook.SheetNames) {
@@ -142,41 +158,42 @@ function readRows(buffer) {
       grids.push((sheet["!data"] || (Array.isArray(sheet) ? sheet : [])).map((r) => (r || []).map((c) => (c == null ? "" : c.v))));
     }
   }
-  const rows = [];
   // Excel-safe text like ="230083" is just 230083.
   const clean = (v) => (typeof v === "string" ? v.trim().replace(/^="(.*)"$/, "$1") : v);
   const labelOf = (v) => String(v ?? "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
   for (const grid of grids) {
-    const headerAt = grid.findIndex((row) => row && row.some((v) => /machine (id|code)|device id/.test(labelOf(v))) && row.some((v) => /product( name)?|item name/.test(labelOf(v))));
-    if (headerAt < 0) continue;
-    const header = grid[headerAt].map(labelOf);
-    const col = (...names) => { for (const want of names) { const at = header.findIndex((cell) => cell === want); if (at >= 0) return at; } return -1; };
-    const like = (pattern) => header.findIndex((cell) => pattern.test(cell));
-    const at = {
-      date: col("date", "transaction date", "order date", "created at", "created on", "date time", "timestamp"),
-      time: col("time", "transaction time", "order time"),
-      order: col("order id", "transaction id", "txn id", "order no", "order number"),
-      product: col("product name", "product", "item name"),
-      qty: col("quantity", "qty"),
-      amount: col("payment price", "amount", "total amount", "total", "price", "product price", "selling price", "unit price"),
-      status: col("vend status", "status", "order status"),
-      dispense: col("dispense status"),
-      paid: col("payment status"),
-      comment: col("vend comment"),
-      machine: col("machine name", "device name"),
-      machineId: col("machine id", "machine code", "device id"),
-      pay: like(/payment (mode|method|type|gateway)|pay mode|mode of payment|^mode$/),
-    };
-    if (at.date < 0 || at.product < 0 || at.machineId < 0) continue;
-    for (let index = headerAt + 1; index < grid.length; index += 1) {
-      const row = grid[index];
+    let at = null;
+    for (const row of grid) {
+      if (!at) {
+        if (!(row && row.some((v) => /machine (id|code)|device id/.test(labelOf(v))) && row.some((v) => /product( name)?|item name/.test(labelOf(v))))) continue;
+        const header = row.map(labelOf);
+        const col = (...names) => { for (const want of names) { const found = header.findIndex((cell) => cell === want); if (found >= 0) return found; } return -1; };
+        const like = (pattern) => header.findIndex((cell) => pattern.test(cell));
+        const found = {
+          date: col("date", "transaction date", "order date", "created at", "created on", "date time", "timestamp"),
+          time: col("time", "transaction time", "order time"),
+          order: col("order id", "transaction id", "txn id", "order no", "order number"),
+          product: col("product name", "product", "item name"),
+          qty: col("quantity", "qty"),
+          amount: col("payment price", "amount", "total amount", "total", "price", "product price", "selling price", "unit price"),
+          status: col("vend status", "status", "order status"),
+          dispense: col("dispense status"),
+          paid: col("payment status"),
+          comment: col("vend comment"),
+          machine: col("machine name", "device name"),
+          machineId: col("machine id", "machine code", "device id"),
+          pay: like(/payment (mode|method|type|gateway)|pay mode|mode of payment|^mode$/),
+        };
+        if (found.date < 0 || found.product < 0 || found.machineId < 0) break;
+        at = Object.entries(found);
+        continue;
+      }
       if (!row || row.length < 2) continue;
       const out = {};
-      for (const [key, column] of Object.entries(at)) out[key] = column >= 0 ? clean(row[column]) : undefined;
-      rows.push(out);
+      for (const [key, column] of at) out[key] = column >= 0 ? clean(row[column]) : undefined;
+      yield out;
     }
   }
-  return rows;
 }
 
 /* ---------- The "Sales By Machine" report ---------- */
@@ -591,17 +608,19 @@ export async function importNutanixReport({ base64, fileName, by, gzip, hint = "
 }
 
 async function importTransactions({ buffer, fileName, by }) {
-  const rows = readRows(buffer);
-  if (!rows.length) throw new Error("This doesn't look like a transactions report (it needs Date, Machine ID and Product Name columns).");
+  // First look: how many rows, and whether the report names Nutanix's machines.
+  let count = 0;
+  let named = false;
+  for (const row of eachRow(buffer)) { count += 1; if (!named && /nutanix/i.test(String(row.machine || ""))) named = true; }
+  if (!count) throw new Error("This doesn't look like a transactions report (it needs Date, Machine ID and Product Name columns).");
   // A report of the whole organisation: keep only Nutanix's machines when it names them.
-  const named = rows.some((row) => /nutanix/i.test(String(row.machine || "")));
   const groups = new Map();
   const machines = new Map();
   const days = new Set();
   let skipped = 0;
   let sold = 0;
   let failed = 0;
-  for (const row of rows) {
+  for (const row of eachRow(buffer)) {
     const machineId = String(row.machineId ?? "").trim();
     const product = String(row.product ?? "").replace(/\s+/g, " ").trim();
     const when = whenOf(row.date, row.time);
@@ -670,7 +689,7 @@ async function importTransactions({ buffer, fileName, by }) {
   const dayList = [...days].sort();
   const { rows: saved } = await db.query(
     "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by, report, sales) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'transactions', $9) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float",
-    [fileName || null, dayList[0], dayList[dayList.length - 1], rows.length, sold, failed, machines.size, by || null, round(list.filter((g) => g.ok).reduce((sum, g) => sum + g.amount, 0))]
+    [fileName || null, dayList[0], dayList[dayList.length - 1], count, sold, failed, machines.size, by || null, round(list.filter((g) => g.ok).reduce((sum, g) => sum + g.amount, 0))]
   );
   return { ...saved[0], skipped, only_nutanix: named };
 }
