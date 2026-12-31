@@ -11,6 +11,7 @@
       NUTANIX_GMAIL_APP_PASSWORD  a Google "App password" for it (16 letters)
     Without them nothing runs.
 ========================================================= */
+import crypto from "crypto";
 import { ImapFlow } from "imapflow";
 import { importNutanixReport } from "./nutanixDashboard.js";
 import { hasPage } from "./accessControl.js";
@@ -45,6 +46,54 @@ async function setStatus(patch) {
   );
 }
 
+// The text parts of an email (HTML first), to find a "Download report" link in it.
+function textPartsOf(node, out = []) {
+  if (!node) return out;
+  if (node.childNodes?.length) node.childNodes.forEach((child) => textPartsOf(child, out));
+  else if (/^text\/(html|plain)$/i.test(node.type || "") && node.disposition !== "attachment") out.push({ part: node.part || "1", html: /html/i.test(node.type) });
+  return out.sort((a, b) => b.html - a.html);
+}
+
+const unescapeHtml = (text) => String(text).replace(/&amp;/g, "&").replace(/&#x2F;/gi, "/").replace(/&#47;/g, "/").replace(/&quot;/g, '"').replace(/&#39;/g, "'");
+
+/* The report links in an email body: links whose words or address say download / report / export,
+   or point at a CSV / PDF / Excel file. */
+export function reportLinksIn(body, html) {
+  const links = [];
+  if (html) {
+    for (const found of String(body).matchAll(/<a\b[^>]*?href\s*=\s*["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi)) {
+      const url = unescapeHtml(found[1]).trim();
+      const words = found[2].replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (/^https:\/\//i.test(url) && (/download|report|export/i.test(words) || /\.(csv|pdf|xlsx|xls)(\?|$)|download|export/i.test(url))) links.push({ url, words });
+    }
+  }
+  if (!links.length) {
+    for (const found of String(body).matchAll(/https:\/\/[^\s"'<>]+/gi)) {
+      const url = unescapeHtml(found[0]).replace(/[).,]+$/, "");
+      if (/\.(csv|pdf|xlsx|xls)(\?|$)|download|export/i.test(url)) links.push({ url, words: "" });
+    }
+  }
+  return [...new Map(links.map((link) => [link.url, link])).values()].slice(0, 5);
+}
+
+const linkKey = (url) => crypto.createHash("sha1").update(url).digest("hex").slice(0, 16);
+
+/* Download a report link (as "Download report" would in a browser). A web page instead of a file
+   means the link needs a login or has expired. */
+async function fetchReport(url) {
+  const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120000), headers: { "User-Agent": "Mozilla/5.0 (Snackit dashboard)" } });
+  if (!res.ok) throw Object.assign(new Error(`The download link answered ${res.status}${res.status === 403 || res.status === 404 ? " (it may have expired)" : ""}.`), { final: res.status < 500 });
+  const type = res.headers.get("content-type") || "";
+  const disposition = res.headers.get("content-disposition") || "";
+  const buffer = Buffer.from(await res.arrayBuffer());
+  if (buffer.length > 80 * 1024 * 1024) throw Object.assign(new Error("The report file is too big (over 80 MB)."), { final: true });
+  const looksHtml = /text\/html/i.test(type) || /^\s*<(!doctype|html)/i.test(buffer.subarray(0, 200).toString("utf8"));
+  if (looksHtml && !/attachment/i.test(disposition)) throw Object.assign(new Error("The download link opened a web page instead of a file (it may need a login, or has expired)."), { final: true });
+  const named = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)?.[1];
+  const fromUrl = decodeURIComponent(new URL(res.url || url).pathname.split("/").pop() || "");
+  return { buffer, name: (named ? decodeURIComponent(named) : /\.(csv|pdf|xlsx|xls)$/i.test(fromUrl) ? fromUrl : "report").slice(0, 160) };
+}
+
 function attachmentsOf(node, out = []) {
   if (!node) return out;
   if (node.childNodes?.length) node.childNodes.forEach((child) => attachmentsOf(child, out));
@@ -75,22 +124,53 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
         const from = (msg.envelope?.from || []).map((a) => `${a.name || ""} <${a.address || ""}>`).join(", ");
         const subject = msg.envelope?.subject || "";
         const vnetra = /vnetra/i.test(`${from} ${subject}`);
+        const messageId = msg.envelope?.messageId || `uid-${msg.uid}`;
+        let attached = 0;
         for (const file of attachmentsOf(msg.bodyStructure)) {
           if (!REPORT_TYPE.test(file.name) || !(REPORT_NAME.test(file.name) || vnetra)) continue;
-          const messageId = msg.envelope?.messageId || `uid-${msg.uid}`;
+          attached += 1;
           found.push({ uid: msg.uid, part: file.part, name: file.name, key: `${messageId}|${file.name}`, messageId, from, subject, at: msg.internalDate });
         }
+        // No file attached: the email has a "Download report" button. Links are only followed in
+        // the report sender's emails.
+        if (!attached && vnetra) found.push({ uid: msg.uid, body: textPartsOf(msg.bodyStructure)[0], messageId, from, subject, at: msg.internalDate });
       }
       // Oldest first, so a newer report of the same days is the one that stays.
       found.sort((a, b) => new Date(a.at) - new Date(b.at));
-      for (const file of found) {
+      const readPart = async (uid, part) => {
+        const { content } = await client.download(String(uid), part, { uid: true });
+        const chunks = [];
+        for await (const chunk of content) chunks.push(chunk);
+        return Buffer.concat(chunks);
+      };
+      // Emails with a download button: read the email, then each report link in it.
+      const files = [];
+      for (const item of found) {
+        if (!("body" in item)) { files.push(item); continue; }
+        if (!item.body) continue;
+        const { rows: done } = await db.query("SELECT 1 FROM nutanix_mail_files WHERE message_id = $1 AND key LIKE $2 LIMIT 1", [item.messageId, `${item.messageId}|link:%`]);
+        if (done.length) continue;
+        const text = (await readPart(item.uid, item.body.part)).toString("utf8");
+        reportLinksIn(text, item.body.html).forEach((link, index) => files.push({ ...item, link: link.url, name: link.words || `report link ${index + 1}`, key: `${item.messageId}|link:${linkKey(link.url)}` }));
+      }
+      for (const file of files) {
         const { rows: seen } = await db.query("SELECT 1 FROM nutanix_mail_files WHERE key = $1", [file.key]);
         if (seen.length) continue;
         try {
-          const { content } = await client.download(String(file.uid), file.part, { uid: true });
-          const chunks = [];
-          for await (const chunk of content) chunks.push(chunk);
-          const buffer = Buffer.concat(chunks);
+          let buffer;
+          if (file.link) {
+            try {
+              const got = await fetchReport(file.link);
+              buffer = got.buffer;
+              file.name = got.name;
+            } catch (err) {
+              // A network hiccup is tried again next time; a wrong / expired link isn't.
+              if (!err.final) { summary.errors.push({ file: file.name, error: err.message }); continue; }
+              throw err;
+            }
+          } else {
+            buffer = await readPart(file.uid, file.part);
+          }
           const result = await importNutanixReport({ base64: buffer.toString("base64"), fileName: file.name, by });
           await db.query(
             "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, result) VALUES ($1, $2, $3, $4, $5, $6, 'imported', $7) ON CONFLICT (key) DO NOTHING",
