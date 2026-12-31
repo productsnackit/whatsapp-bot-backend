@@ -13,6 +13,7 @@
 ========================================================= */
 import crypto from "crypto";
 import { ImapFlow } from "imapflow";
+import XLSX from "xlsx";
 import { importNutanixReport } from "./nutanixDashboard.js";
 import { hasPage } from "./accessControl.js";
 
@@ -26,7 +27,7 @@ export const mailConfigured = () => Boolean(user() && password());
 // A report file: by its name (vNetra's "Transactions-Log-…", "Sales-By-Product-…"), or any
 // CSV / PDF / Excel in an email that says vNetra.
 const REPORT_NAME = /transactions?[\s_-]*log|sales[\s_-]*by[\s_-]*(product|machine)/i;
-const REPORT_TYPE = /\.(csv|pdf|xlsx|xls)$/i;
+const REPORT_TYPE = /\.(csv|pdf|xlsx|xls|zip)$/i;
 
 export async function ensureNutanixMail(database) {
   db = database;
@@ -80,7 +81,44 @@ const linkKey = (url) => crypto.createHash("sha1").update(url).digest("hex").sli
 
 /* Download a report link (as "Download report" would in a browser). A web page instead of a file
    means the link needs a login or has expired. */
-async function fetchReport(url) {
+// A file address inside a web page: an automatic redirect, or a link to a CSV / Excel / PDF / ZIP
+// or to cloud storage.
+function fileLinkInPage(page, base) {
+  const html = unescapeHtml(page);
+  const candidates = [
+    html.match(/http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'>\s]+)/i)?.[1],
+    html.match(/(?:window\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']/i)?.[1],
+    ...[...html.matchAll(/(?:href|src)\s*=\s*["']([^"']+)["']/gi)].map((m) => m[1]).filter((u) => /\.(csv|pdf|xlsx|xls|zip)(\?|$)|amazonaws\.com|blob\.core\.windows\.net|storage\.googleapis\.com|download|export/i.test(u)),
+    ...[...html.matchAll(/https:\/\/[^\s"'<>]+\.(?:csv|pdf|xlsx|xls|zip)(?:\?[^\s"'<>]*)?/gi)].map((m) => m[0]),
+  ].filter(Boolean);
+  for (const raw of candidates) {
+    try { const url = new URL(raw, base).toString(); if (/^https:/i.test(url) && url !== base) return url; } catch { /* not an address */ }
+  }
+  return null;
+}
+
+/* A ZIP of reports (not an Excel file, which is a ZIP inside too): its CSV / Excel / PDF files. */
+function filesInZip(buffer, name) {
+  if (!(buffer[0] === 0x50 && buffer[1] === 0x4b) || /\.xlsx?$/i.test(name)) return null;
+  let zip;
+  try { zip = XLSX.CFB.read(buffer, { type: "buffer" }); } catch { return null; }
+  const paths = zip.FullPaths || [];
+  if (paths.some((path) => /\[Content_Types\]\.xml$/i.test(path))) return null; // an Excel file
+  const files = zip.FileIndex.map((entry, i) => ({ name: String(paths[i] || entry.name).split("/").pop(), buffer: Buffer.from(entry.content || []) }))
+    .filter((file) => file.buffer.length && /\.(csv|pdf|xlsx|xls)$/i.test(file.name));
+  return files.length ? files : null;
+}
+
+// What a file looks like, to explain a file it couldn't read.
+function describe(buffer, name) {
+  const kb = `${Math.max(1, Math.round(buffer.length / 1024))} KB`;
+  const head = buffer.subarray(0, 4).toString("latin1");
+  const kind = head.startsWith("%PDF") ? "PDF" : head.startsWith("PK") ? "Excel / ZIP" : buffer[0] === 0xd0 && buffer[1] === 0xcf ? "old Excel (.xls)" : /^\s*</.test(buffer.subarray(0, 50).toString("utf8")) ? "web page / HTML" : "text";
+  const firstLine = kind === "text" ? buffer.subarray(0, 300).toString("utf8").split(/\r?\n/)[0].replace(/[^\x20-\x7e₹]/g, "").slice(0, 120) : "";
+  return `${name} · ${kind} · ${kb}${firstLine ? ` · first line: ${firstLine}` : ""}`;
+}
+
+async function fetchReport(url, hop = 0) {
   const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(120000), headers: { "User-Agent": "Mozilla/5.0 (Snackit dashboard)" } });
   if (!res.ok) throw Object.assign(new Error(`The download link answered ${res.status}${res.status === 403 || res.status === 404 ? " (it may have expired)" : ""}.`), { final: res.status < 500 });
   const type = res.headers.get("content-type") || "";
@@ -88,7 +126,13 @@ async function fetchReport(url) {
   const buffer = Buffer.from(await res.arrayBuffer());
   if (buffer.length > 80 * 1024 * 1024) throw Object.assign(new Error("The report file is too big (over 80 MB)."), { final: true });
   const looksHtml = /text\/html/i.test(type) || /^\s*<(!doctype|html)/i.test(buffer.subarray(0, 200).toString("utf8"));
-  if (looksHtml && !/attachment/i.test(disposition)) throw Object.assign(new Error("The download link opened a web page instead of a file (it may need a login, or has expired)."), { final: true });
+  if (looksHtml && !/attachment/i.test(disposition)) {
+    // Some links open a small page that then sends the browser on to the file: follow that once.
+    const next = hop < 1 ? fileLinkInPage(buffer.toString("utf8"), res.url || url) : null;
+    if (next) return fetchReport(next, hop + 1);
+    const title = buffer.toString("utf8").match(/<title[^>]*>([^<]{1,80})/i)?.[1]?.trim();
+    throw Object.assign(new Error(`The download link opened a web page instead of a file${title ? ` ("${title}")` : ""} — it may need a login, or has expired.`), { final: true });
+  }
   const named = disposition.match(/filename\*?=(?:UTF-8'')?"?([^";]+)"?/i)?.[1];
   const fromUrl = decodeURIComponent(new URL(res.url || url).pathname.split("/").pop() || "");
   return { buffer, name: (named ? decodeURIComponent(named) : /\.(csv|pdf|xlsx|xls)$/i.test(fromUrl) ? fromUrl : "report").slice(0, 160) };
@@ -171,19 +215,33 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
           } else {
             buffer = await readPart(file.uid, file.part);
           }
-          const result = await importNutanixReport({ base64: buffer.toString("base64"), fileName: file.name, by });
+          // A ZIP can hold several reports: each is loaded.
+          const parts = filesInZip(buffer, file.name) || [{ name: file.name, buffer }];
+          const results = [];
+          const problems = [];
+          for (const part of parts) {
+            try {
+              const result = await importNutanixReport({ base64: part.buffer.toString("base64"), fileName: part.name, by });
+              results.push(result);
+              summary.imported.push({ file: part.name, report: result.report, day_from: result.day_from, day_to: result.day_to, sold: result.sold });
+            } catch (err) {
+              problems.push(`${err.message} [${describe(part.buffer, part.name)}]`);
+            }
+          }
+          if (!results.length) throw Object.assign(new Error(problems.join(" | ")), { notReport: problems.every((text) => /doesn't look like|isn't a report I know|No /i.test(text)) });
           await db.query(
-            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, result) VALUES ($1, $2, $3, $4, $5, $6, 'imported', $7) ON CONFLICT (key) DO NOTHING",
-            [file.key, file.messageId, file.name, file.from, file.subject, file.at, JSON.stringify({ report: result.report, day_from: result.day_from, day_to: result.day_to, sold: result.sold, sales: result.sales })]
+            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, result, error) VALUES ($1, $2, $3, $4, $5, $6, 'imported', $7, $8) ON CONFLICT (key) DO NOTHING",
+            [file.key, file.messageId, file.name, file.from, file.subject, file.at, JSON.stringify(results.map((r) => ({ report: r.report, day_from: r.day_from, day_to: r.day_to, sold: r.sold, sales: r.sales }))), problems.length ? problems.join(" | ").slice(0, 600) : null]
           );
-          summary.imported.push({ file: file.name, report: result.report, day_from: result.day_from, day_to: result.day_to, sold: result.sold });
         } catch (err) {
-          // A file it can't read is remembered too (not tried every 30 minutes); its error is shown.
+          // A file it can't read is remembered too (not tried every 30 minutes); its reason is shown,
+          // and "Try again" on the dashboard tries it again. Other kinds of report are "not a sales report".
+          const status = err.notReport ? "not_report" : "failed";
           await db.query(
-            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, error) VALUES ($1, $2, $3, $4, $5, $6, 'failed', $7) ON CONFLICT (key) DO NOTHING",
-            [file.key, file.messageId, file.name, file.from, file.subject, file.at, String(err.message).slice(0, 300)]
+            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, error) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (key) DO NOTHING",
+            [file.key, file.messageId, file.name, file.from, file.subject, file.at, status, String(err.message).slice(0, 600)]
           );
-          summary.errors.push({ file: file.name, error: err.message });
+          summary.errors.push({ file: file.name, status, error: err.message });
         }
       }
     } finally {
@@ -225,6 +283,20 @@ export function registerNutanixMailRoutes(app, { auth }) {
   const guard = (req, res, next) => (hasPage(req.user, "nutanix") ? next() : res.status(403).json({ error: "No access to the Nutanix dashboard" }));
   app.get("/nutanix/mail", auth, guard, async (req, res) => {
     try { res.json(await nutanixMailStatus()); } catch (err) { console.log("NUTANIX MAIL STATUS ERROR:", err.message); res.status(500).json({ error: "Server error" }); }
+  });
+  // "Try again": files it couldn't read (last 3 days) are read again.
+  app.post("/nutanix/mail/retry", auth, guard, async (req, res) => {
+    try {
+      if (!mailConfigured()) return res.status(400).json({ error: "Email isn't connected yet." });
+      await db.query("DELETE FROM nutanix_mail_files WHERE status IN ('failed', 'not_report') AND done_at > NOW() - INTERVAL '4 days'");
+      const result = await checkNutanixMail({ by: `Email (checked by ${req.user?.name || req.user?.username || "staff"})` });
+      if (result.busy) return res.status(409).json({ error: "Already checking the email — try again in a minute." });
+      if (result.error) return res.status(400).json({ error: result.error });
+      res.json({ ...result, status: await nutanixMailStatus() });
+    } catch (err) {
+      console.log("NUTANIX MAIL RETRY ERROR:", err.message);
+      res.status(500).json({ error: "Server error" });
+    }
   });
   // "Check email now" on the dashboard.
   app.post("/nutanix/mail/check", auth, guard, async (req, res) => {

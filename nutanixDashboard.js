@@ -444,10 +444,21 @@ function whenOf(date, time) {
   return { day, hour: hour == null || hour > 23 ? 0 : hour };
 }
 
+// Text saved as UTF-16 (some exports do this) is turned into ordinary UTF-8 text.
+function asUtf8(buffer) {
+  const le = buffer[0] === 0xff && buffer[1] === 0xfe;
+  const be = buffer[0] === 0xfe && buffer[1] === 0xff;
+  const zeros = !le && !be && buffer.length > 40 && buffer.subarray(0, 400).filter((b, i) => i % 2 === 1 && b === 0).length > 150;
+  if (le || zeros) return Buffer.from(buffer.subarray(le ? 2 : 0).toString("utf16le"), "utf8");
+  if (be) { const swapped = Buffer.from(buffer.subarray(2)); swapped.swap16(); return Buffer.from(swapped.toString("utf16le"), "utf8"); }
+  return buffer;
+}
+
 export async function importNutanixReport({ base64, fileName, by, gzip }) {
   let buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
   // Big CSVs come compressed from the browser.
   if (gzip || (buffer[0] === 0x1f && buffer[1] === 0x8b)) buffer = zlib.gunzipSync(buffer);
+  buffer = asUtf8(buffer);
   // PDF: the Sales By Machine report.
   if (buffer.subarray(0, 5).toString() === "%PDF-") {
     let pages;
