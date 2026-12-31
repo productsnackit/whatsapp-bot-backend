@@ -175,7 +175,8 @@ function readRows(buffer) {
 }
 
 /* ---------- The "Sales By Machine" report ---------- */
-const label = (text) => String(text ?? "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\s+/g, " ").trim();
+// Column names: letters only, without a currency word ("Total Sales (INR)", "Total Sales Rs" = "total sales").
+const label = (text) => String(text ?? "").toLowerCase().replace(/[^a-z ]/g, " ").replace(/\b(inr|rs|rupees?)\b/g, " ").replace(/\s+/g, " ").trim();
 const SBM_COLUMNS = {
   id: ["machine id"], name: ["machine name"], location: ["machine location", "location"], supervisor: ["supervisor name", "supervisor"],
   category: ["machine category", "category"], qty: ["quantity", "total quantity"], cash_qty: ["cash quantity"], cashless_qty: ["cashless quantity"],
@@ -183,7 +184,8 @@ const SBM_COLUMNS = {
 };
 const NUMBER_KEYS = ["qty", "cash_qty", "cashless_qty", "sales", "cash_sales", "cashless_sales"];
 const isSalesByMachine = (labels) => labels.includes("machine id") && labels.includes("total sales") && !labels.some((l) => /product/.test(l));
-const num = (value) => Number(String(value ?? "").replace(/[₹,\s]/g, "")) || 0;
+// "₹1,000.00", "Rs. 1,000", "1 000" → 1000 (any currency sign or word is ignored).
+const num = (value) => (typeof value === "number" ? value : Number(String(value ?? "").replace(/^[^\d.-]+/, "").replace(/[^\d.-]/g, "")) || 0);
 
 // "Nov 1, 2026, 12:00 AM - Nov 30, 2026, 11:59 PM", or the file name "…-01Nov26_00_00_00-30Nov26_23_59_59-…".
 function periodOf(text, fileName) {
@@ -194,6 +196,21 @@ function periodOf(text, fileName) {
   if (m) return { from: day(m[1], m[2], m[3]), to: day(m[4], m[5], m[6]) };
   m = String(fileName || "").match(/(\d{2})([a-z]{3})(\d{2})_\d{2}_\d{2}_\d{2}-(\d{2})([a-z]{3})(\d{2})_/i);
   if (m) return { from: day(m[1], m[2], m[3]), to: day(m[4], m[5], m[6]) };
+  // "2026-12-01 to 2026-12-30", "01/12/2026 - 30/12/2026" (day first, as written in India).
+  const all = `${text || ""} ${fileName || ""}`;
+  m = all.match(/(\d{4})-(\d{2})-(\d{2})[^\d]{1,12}?(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return { from: `${m[1]}-${m[2]}-${m[3]}`, to: `${m[4]}-${m[5]}-${m[6]}` };
+  m = all.match(/(\d{1,2})[/.](\d{1,2})[/.](\d{4})[^\d]{1,12}?(\d{1,2})[/.](\d{1,2})[/.](\d{4})/);
+  if (m) return { from: `${m[3]}-${pad(m[2])}-${pad(m[1])}`, to: `${m[6]}-${pad(m[5])}-${pad(m[4])}` };
+  // One day only: "30 Dec 2026", "Dec 30, 2026", "2026-12-30", "30/12/2026", "30Dec26".
+  m = all.match(/(\d{1,2})[\s-]?([a-z]{3,9})[\s,-]*(\d{4}|\d{2})(?!\d)/i);
+  if (m && MONTHS[m[2].slice(0, 3).toLowerCase()]) { const d = day(m[1], m[2], m[3]); return { from: d, to: d }; }
+  m = all.match(/([a-z]{3,9})\s+(\d{1,2}),?\s+(\d{4})/i);
+  if (m && MONTHS[m[1].slice(0, 3).toLowerCase()]) { const d = day(m[2], m[1], m[3]); return { from: d, to: d }; }
+  m = all.match(/(\d{4})-(\d{2})-(\d{2})/);
+  if (m) return { from: m[0], to: m[0] };
+  m = all.match(/(\d{1,2})[/.](\d{1,2})[/.](\d{4})/);
+  if (m) { const d = `${m[3]}-${pad(m[2])}-${pad(m[1])}`; return { from: d, to: d }; }
   return null;
 }
 
@@ -454,7 +471,8 @@ function asUtf8(buffer) {
   return buffer;
 }
 
-export async function importNutanixReport({ base64, fileName, by, gzip }) {
+// hint: words from the email (subject, text) that can carry the report's dates.
+export async function importNutanixReport({ base64, fileName, by, gzip, hint = "" }) {
   let buffer = Buffer.from(String(base64 || "").replace(/^data:[^,]+,/, ""), "base64");
   // Big CSVs come compressed from the browser.
   if (gzip || (buffer[0] === 0x1f && buffer[1] === 0x8b)) buffer = zlib.gunzipSync(buffer);
@@ -466,21 +484,25 @@ export async function importNutanixReport({ base64, fileName, by, gzip }) {
     const labels = new Set(pages.flat().map((i) => label(i.text)));
     if (labels.has("machine id")) {
       const read = salesByMachineFromPdf(pages);
-      if (read.rows.length) return importSalesByMachine({ ...read, fileName, by });
+      if (read.rows.length) return importSalesByMachine({ ...read, text: `${read.text || ""} ${hint}`, fileName, by });
     } else if (labels.has("product name")) {
       const read = pdfReport(pages, { first: "product name", columns: SBP_COLUMNS, numberKeys: SBP_NUMBERS });
-      if (read.rows.length) return importSalesByProduct({ ...read, fileName, by });
+      if (read.rows.length) return importSalesByProduct({ ...read, text: `${read.text || ""} ${hint}`, fileName, by });
     }
     throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine or Sales By Product)."), { expose: true });
   }
   // A big CSV is the Transactions Log: read it as text (the report readers below need a workbook).
   const head = buffer.subarray(0, 4000).toString("utf8").toLowerCase();
   if (/dispense status|order id/.test(head) && !(buffer[0] === 0x50 && buffer[1] === 0x4b)) return importTransactions({ buffer, fileName, by });
-  const workbook = XLSX.read(buffer, { type: "buffer", cellDates: false });
+  // A CSV is read as UTF-8 text, so "₹" and other signs stay as written.
+  const isText = !(buffer[0] === 0x50 && buffer[1] === 0x4b) && !(buffer[0] === 0xd0 && buffer[1] === 0xcf);
+  const workbook = isText
+    ? XLSX.read(buffer.toString("utf8").replace(/^\uFEFF/, ""), { type: "string", cellDates: false, raw: true })
+    : XLSX.read(buffer, { type: "buffer", cellDates: false });
   const sheet = salesByMachineFromSheet(workbook);
-  if (sheet?.rows.length) return importSalesByMachine({ ...sheet, fileName, by });
+  if (sheet?.rows.length) return importSalesByMachine({ ...sheet, text: `${sheet.text || ""} ${hint}`, fileName, by });
   const productSheet = salesByProductFromSheet(workbook);
-  if (productSheet?.rows.length) return importSalesByProduct({ ...productSheet, fileName, by });
+  if (productSheet?.rows.length) return importSalesByProduct({ ...productSheet, text: `${productSheet.text || ""} ${hint}`, fileName, by });
   return importTransactions({ buffer, fileName, by });
 }
 

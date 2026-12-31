@@ -36,6 +36,9 @@ export async function ensureNutanixMail(database) {
       key TEXT PRIMARY KEY, message_id TEXT, file_name TEXT, mail_from TEXT, subject TEXT, mail_at TIMESTAMPTZ,
       status TEXT NOT NULL, result JSONB, error TEXT, done_at TIMESTAMPTZ DEFAULT NOW()
     )`);
+  // The same report is often emailed more than once: a file with the same contents is skipped.
+  await db.query("ALTER TABLE nutanix_mail_files ADD COLUMN IF NOT EXISTS content_hash TEXT");
+  await db.query("CREATE INDEX IF NOT EXISTS nutanix_mail_files_hash_idx ON nutanix_mail_files (content_hash)");
 }
 
 async function setStatus(patch) {
@@ -195,7 +198,8 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
         const { rows: done } = await db.query("SELECT 1 FROM nutanix_mail_files WHERE message_id = $1 AND key LIKE $2 LIMIT 1", [item.messageId, `${item.messageId}|link:%`]);
         if (done.length) continue;
         const text = (await readPart(item.uid, item.body.part)).toString("utf8");
-        reportLinksIn(text, item.body.html).forEach((link, index) => files.push({ ...item, link: link.url, name: link.words || `report link ${index + 1}`, key: `${item.messageId}|link:${linkKey(link.url)}` }));
+        const words = text.replace(/<style[\s\S]*?<\/style>/gi, " ").replace(/<[^>]+>/g, " ").replace(/&nbsp;/g, " ").replace(/\s+/g, " ").slice(0, 600);
+        reportLinksIn(text, item.body.html).forEach((link, index) => files.push({ ...item, words, link: link.url, name: link.words || `report link ${index + 1}`, key: `${item.messageId}|link:${linkKey(link.url)}` }));
       }
       for (const file of files) {
         const { rows: seen } = await db.query("SELECT 1 FROM nutanix_mail_files WHERE key = $1", [file.key]);
@@ -215,13 +219,24 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
           } else {
             buffer = await readPart(file.uid, file.part);
           }
+          // Exactly the same file as one already loaded (the same report emailed again): skipped.
+          const hash = crypto.createHash("sha1").update(buffer).digest("hex");
+          const { rows: same } = await db.query("SELECT file_name FROM nutanix_mail_files WHERE content_hash = $1 AND status = 'imported' LIMIT 1", [hash]);
+          if (same.length) {
+            await db.query(
+              "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, content_hash) VALUES ($1, $2, $3, $4, $5, $6, 'duplicate', $7) ON CONFLICT (key) DO NOTHING",
+              [file.key, file.messageId, file.name, file.from, file.subject, file.at, hash]
+            );
+            summary.duplicates = (summary.duplicates || 0) + 1;
+            continue;
+          }
           // A ZIP can hold several reports: each is loaded.
           const parts = filesInZip(buffer, file.name) || [{ name: file.name, buffer }];
           const results = [];
           const problems = [];
           for (const part of parts) {
             try {
-              const result = await importNutanixReport({ base64: part.buffer.toString("base64"), fileName: part.name, by });
+              const result = await importNutanixReport({ base64: part.buffer.toString("base64"), fileName: part.name, by, hint: `${file.subject || ""} ${file.words || ""}` });
               results.push(result);
               summary.imported.push({ file: part.name, report: result.report, day_from: result.day_from, day_to: result.day_to, sold: result.sold });
             } catch (err) {
@@ -230,8 +245,8 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
           }
           if (!results.length) throw Object.assign(new Error(problems.join(" | ")), { notReport: problems.every((text) => /doesn't look like|isn't a report I know|No /i.test(text)) });
           await db.query(
-            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, result, error) VALUES ($1, $2, $3, $4, $5, $6, 'imported', $7, $8) ON CONFLICT (key) DO NOTHING",
-            [file.key, file.messageId, file.name, file.from, file.subject, file.at, JSON.stringify(results.map((r) => ({ report: r.report, day_from: r.day_from, day_to: r.day_to, sold: r.sold, sales: r.sales }))), problems.length ? problems.join(" | ").slice(0, 600) : null]
+            "INSERT INTO nutanix_mail_files (key, message_id, file_name, mail_from, subject, mail_at, status, result, error, content_hash) VALUES ($1, $2, $3, $4, $5, $6, 'imported', $7, $8, $9) ON CONFLICT (key) DO NOTHING",
+            [file.key, file.messageId, file.name, file.from, file.subject, file.at, JSON.stringify(results.map((r) => ({ report: r.report, day_from: r.day_from, day_to: r.day_to, sold: r.sold, sales: r.sales }))), problems.length ? problems.join(" | ").slice(0, 600) : null, hash]
           );
         } catch (err) {
           // A file it can't read is remembered too (not tried every 30 minutes); its reason is shown,
@@ -267,7 +282,7 @@ export async function checkNutanixMail({ by = "Email", makeClient = null } = {})
 export async function nutanixMailStatus() {
   const { rows } = await db.query("SELECT value FROM app_settings WHERE key = 'nutanix_mail_status'").catch(() => ({ rows: [] }));
   const { rows: files } = await db.query(
-    "SELECT file_name, mail_at, status, result, error, done_at FROM nutanix_mail_files ORDER BY done_at DESC LIMIT 10"
+    "SELECT file_name, mail_at, status, result, error, done_at FROM nutanix_mail_files WHERE status <> 'duplicate' ORDER BY done_at DESC LIMIT 10"
   ).catch(() => ({ rows: [] }));
   const address = user();
   return {
@@ -276,6 +291,7 @@ export async function nutanixMailStatus() {
     address: address ? address.replace(/^(.{2}).*(@.*)$/, "$1…$2") : null,
     ...(rows[0] ? JSON.parse(rows[0].value) : {}),
     files,
+    duplicates: (await db.query("SELECT COUNT(*)::int AS n FROM nutanix_mail_files WHERE status = 'duplicate' AND done_at > NOW() - INTERVAL '7 days'").catch(() => ({ rows: [{ n: 0 }] }))).rows[0].n,
   };
 }
 
