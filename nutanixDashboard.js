@@ -25,6 +25,11 @@ const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8,
 
 export async function ensureNutanix(database) {
   db = database;
+  // The daily summary report (Sales By Location (Days)): each location's sales per day, used to
+  // check the dashboard's own day totals.
+  await db.query(`CREATE TABLE IF NOT EXISTS nutanix_location_days (
+    location TEXT NOT NULL, day DATE NOT NULL, sales NUMERIC NOT NULL DEFAULT 0, upload_id INTEGER, PRIMARY KEY (location, day)
+  )`);
   await db.query(`
     CREATE TABLE IF NOT EXISTS nutanix_sales (
       day DATE NOT NULL, hour SMALLINT NOT NULL, machine_id TEXT NOT NULL, product TEXT NOT NULL,
@@ -461,6 +466,79 @@ function whenOf(date, time) {
   return { day, hour: hour == null || hour > 23 ? 0 : hour };
 }
 
+/* ---------- Sales By Location (Days): a location per row, its total, then one amount per day ---------- */
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+function locationDaysFromPdf(pages) {
+  const rows = [];
+  let days = [];
+  let text = "";
+  for (const items of pages) {
+    text += ` ${items.map((i) => i.text).join(" ")}`;
+    // Lines: pieces at the same height, left to right.
+    const lines = new Map();
+    for (const item of items) { const y = Math.round(item.y); if (!lines.has(y)) lines.set(y, []); lines.get(y).push(item); }
+    for (const line of [...lines.entries()].sort((a, b) => b[0] - a[0]).map(([, list]) => list.sort((a, b) => a.x - b.x))) {
+      const dates = line.filter((i) => DAY_RE.test(i.text)).map((i) => i.text);
+      if (dates.length >= 1 && dates.length >= line.length / 2) { days = dates; continue; }
+      const numbers = line.filter((i) => /^-?[\d,]+(\.\d+)?$/.test(i.text));
+      const words = line.filter((i) => !/^-?[\d,]+(\.\d+)?$/.test(i.text) && i.text !== "-").map((i) => i.text).join(" ").trim();
+      if (days.length && words && numbers.length === days.length + 1 && !/total|page|date range/i.test(words)) {
+        rows.push({ location: words, total: num(numbers[0].text), days: Object.fromEntries(days.map((d, i) => [d, num(numbers[i + 1].text)])) });
+      }
+    }
+  }
+  return { rows, text };
+}
+function locationDaysFromSheet(workbook) {
+  for (const name of workbook.SheetNames) {
+    const grid = XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, raw: false, defval: "" });
+    const headerAt = grid.findIndex((row) => row.some((c) => label(c) === "machine location") && row.filter((c) => DAY_RE.test(String(c).trim())).length >= 1);
+    if (headerAt < 0) continue;
+    const header = grid[headerAt].map((c) => String(c).trim());
+    const locAt = header.findIndex((c) => label(c) === "machine location");
+    const subAt = header.findIndex((c) => label(c) === "sub location");
+    const totalAt = header.findIndex((c) => /total/i.test(c));
+    const dayCols = header.map((c, i) => (DAY_RE.test(c) ? [c, i] : null)).filter(Boolean);
+    const rows = [];
+    for (const row of grid.slice(headerAt + 1)) {
+      const location = [row[locAt], subAt >= 0 && row[subAt] !== "-" ? row[subAt] : ""].map((v) => String(v || "").trim()).filter(Boolean).join(" · ");
+      if (!location || /^total$/i.test(location)) continue;
+      rows.push({ location, total: totalAt >= 0 ? num(row[totalAt]) : null, days: Object.fromEntries(dayCols.map(([d, i]) => [d, num(row[i])])) });
+    }
+    return { rows, text: grid.slice(0, headerAt).flat().join(" ") };
+  }
+  return null;
+}
+async function importLocationDays({ rows, text, fileName, by }) {
+  const days = [...new Set(rows.flatMap((r) => Object.keys(r.days)))].sort();
+  if (!rows.length || !days.length) throw Object.assign(new Error("No days found in this Sales By Location report."), { expose: true });
+  const sales = rows.reduce((sum, r) => sum + Object.values(r.days).reduce((x, v) => x + v, 0), 0);
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows: up } = await client.query(
+      "INSERT INTO nutanix_uploads (file_name, day_from, day_to, rows, sold, failed, machines, uploaded_by, report, sales) VALUES ($1, $2, $3, $4, 0, 0, 0, $5, 'sales_by_location', $6) RETURNING id, file_name, day_from::text, day_to::text, rows, sold, failed, machines, uploaded_by, uploaded_at, report, sales::float",
+      [fileName || null, days[0], days[days.length - 1], rows.length, by || null, Math.round(sales * 100) / 100]
+    );
+    await client.query("DELETE FROM nutanix_location_days WHERE day BETWEEN $1 AND $2", [days[0], days[days.length - 1]]);
+    for (const r of rows) {
+      for (const [day, value] of Object.entries(r.days)) {
+        await client.query(
+          "INSERT INTO nutanix_location_days (location, day, sales, upload_id) VALUES ($1, $2, $3, $4) ON CONFLICT (location, day) DO UPDATE SET sales = nutanix_location_days.sales + EXCLUDED.sales, upload_id = EXCLUDED.upload_id",
+          [r.location, day, value, up[0].id]
+        );
+      }
+    }
+    await client.query("COMMIT");
+    return { ...up[0], report: "sales_by_location", sold: 0, locations: rows.length };
+  } catch (err) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 // Text saved as UTF-16 (some exports do this) is turned into ordinary UTF-8 text.
 function asUtf8(buffer) {
   const le = buffer[0] === 0xff && buffer[1] === 0xfe;
@@ -482,6 +560,10 @@ export async function importNutanixReport({ base64, fileName, by, gzip, hint = "
     let pages;
     try { pages = await allPdfPages(buffer); } catch { throw Object.assign(new Error("This PDF couldn't be read."), { expose: true }); }
     const labels = new Set(pages.flat().map((i) => label(i.text)));
+    if (labels.has("machine location") && pages.flat().some((i) => DAY_RE.test(i.text))) {
+      const read = locationDaysFromPdf(pages);
+      if (read.rows.length) return importLocationDays({ ...read, fileName, by });
+    }
     if (labels.has("machine id")) {
       const read = salesByMachineFromPdf(pages);
       if (read.rows.length) return importSalesByMachine({ ...read, text: `${read.text || ""} ${hint}`, fileName, by });
@@ -489,7 +571,7 @@ export async function importNutanixReport({ base64, fileName, by, gzip, hint = "
       const read = pdfReport(pages, { first: "product name", columns: SBP_COLUMNS, numberKeys: SBP_NUMBERS });
       if (read.rows.length) return importSalesByProduct({ ...read, text: `${read.text || ""} ${hint}`, fileName, by });
     }
-    throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine or Sales By Product)."), { expose: true });
+    throw Object.assign(new Error("This PDF isn't a report I know yet (Sales By Machine, Sales By Product or Sales By Location (Days))."), { expose: true });
   }
   // A big CSV is the Transactions Log: read it as text (the report readers below need a workbook).
   const head = buffer.subarray(0, 4000).toString("utf8").toLowerCase();
@@ -499,6 +581,8 @@ export async function importNutanixReport({ base64, fileName, by, gzip, hint = "
   const workbook = isText
     ? XLSX.read(buffer.toString("utf8").replace(/^\uFEFF/, ""), { type: "string", cellDates: false, raw: true })
     : XLSX.read(buffer, { type: "buffer", cellDates: false });
+  const locationSheet = locationDaysFromSheet(workbook);
+  if (locationSheet?.rows.length) return importLocationDays({ ...locationSheet, fileName, by });
   const sheet = salesByMachineFromSheet(workbook);
   if (sheet?.rows.length) return importSalesByMachine({ ...sheet, text: `${sheet.text || ""} ${hint}`, fileName, by });
   const productSheet = salesByProductFromSheet(workbook);
@@ -612,6 +696,9 @@ async function overview({ from, to }) {
   const productKindSet = new Map(productKindRows.map((r) => [r.product_key, r.kind]));
 
   const q = (sql, params = [from, to]) => db.query(sql, params).then((r) => r.rows);
+  const { rows: reportDays } = await db.query(
+    "SELECT day::text AS date, location, sales::float AS sales FROM nutanix_location_days WHERE day BETWEEN $1 AND $2 ORDER BY day, location", [from, to]
+  ).catch(() => ({ rows: [] }));
   const [daily, byMachine, byProduct, byHour, monthly, machineMonth, periodTotals, yearTotals, productTotals, productDays, productMonths, productTotalMonths, dayHours, payMethods] = await Promise.all([
     q(`SELECT day::text AS date, pay, ok, SUM(qty)::int AS qty, SUM(amount)::float AS amount, SUM(orders)::int AS orders
        FROM nutanix_sales WHERE day BETWEEN $1 AND $2 GROUP BY 1, 2, 3`),
@@ -792,6 +879,24 @@ async function overview({ from, to }) {
     payments_daily: payMethods.map((r) => ({ date: r.date, method: r.method, sales: round(r.amount), orders: r.orders, units: r.qty })),
     day_hours: dayHours.map((r) => ({ date: r.date, hour: r.hour, sales: round(r.amount), orders: r.orders, units: r.qty })),
     kinds: { beverage: roundKind("beverage"), snack: roundKind("snack"), combo: roundKind("combo") },
+    // The daily summary report against the dashboard's own day totals (only days the report has).
+    check: (() => {
+      if (!reportDays.length) return null;
+      const byDay = new Map();
+      for (const r of reportDays) {
+        const d = byDay.get(r.date) || { date: r.date, report: 0, locations: {} };
+        d.report += r.sales; d.locations[r.location] = round((d.locations[r.location] || 0) + r.sales);
+        byDay.set(r.date, d);
+      }
+      const list = [...byDay.values()].map((d) => ({ ...d, report: round(d.report), ours: round(dayMap.get(d.date)?.total || 0) }))
+        .map((d) => ({ ...d, diff: round(d.ours - d.report) }));
+      return {
+        from: list[0].date, to: list[list.length - 1].date,
+        locations: [...new Set(reportDays.map((r) => r.location))],
+        report: round(list.reduce((x, d) => x + d.report, 0)), ours: round(list.reduce((x, d) => x + d.ours, 0)),
+        days: list,
+      };
+    })(),
   };
 }
 
