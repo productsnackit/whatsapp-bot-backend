@@ -155,6 +155,8 @@ const PATH_RULES = [
 export function canUsePath(user, method, path) {
   // Refillers only have their own app (refillerApp.js).
   if (user?.role === "refiller") return path.startsWith("/refiller/") || path === "/logout";
+  // Nutanix logins (people from Nutanix): only their dashboard, never internal chat, employees or anything else.
+  if (user?.role === "nutanix") return path === "/logout" || path === "/me" || (method === "GET" && path === "/nutanix/overview");
   if (user?.isAdmin) return true;
   for (const [pattern, pages] of PATH_RULES) {
     if (pattern.test(path)) {

@@ -36,6 +36,7 @@ import { ensureLocationStock, registerLocationStockRoutes, handleStockDcWhatsApp
 import { ensureSalesData, registerSalesDataRoutes } from "./salesData.js";
 import { ensureNutanix, registerNutanixRoutes } from "./nutanixDashboard.js";
 import { ensureNutanixMail, registerNutanixMailRoutes, checkNutanixMail, mailConfigured } from "./nutanixMail.js";
+import { ensureNutanixUsers, registerNutanixUserRoutes, nutanixSessionUser, nutanixLogin, nutanixLoginPayload } from "./nutanixUsers.js";
 import { ensureGateRegister, registerGateRoutes, cleanGatePhotos } from "./gateRegister.js";
 import { initSupplyAnalytics, registerSupplyAnalyticsRoutes } from "./supplyAnalytics.js";
 import { registerFindingsRoutes, handleFindingWhatsApp } from "./findingsRoutes.js";
@@ -2588,6 +2589,8 @@ function sessionUser(token) {
   }
   if (session.owner) return OWNER_USER;
   // A refiller (refillerApp.js): only their own simple app.
+  // A Nutanix login (nutanixUsers.js): the Nutanix dashboard only, view only.
+  if (session.nutanixUserId) return nutanixSessionUser(session);
   if (session.refillerId) return { role: "refiller", refillerId: session.refillerId, name: session.name, phone: session.phone, pages: [], readOnly: false, isAdmin: false };
   const employee = global.internalUsers.find((user) => String(user.id) === String(session.userId));
   if (!employee) return null; // deleted people are logged out
@@ -2615,7 +2618,7 @@ function auth(req, res, next) {
     if (!canUsePath(user, req.method, req.path)) {
       return res.status(403).json({ error: "You don't have access to this page. Ask an admin." });
     }
-    if (user.readOnly && !["GET", "HEAD"].includes(req.method) && !req.path.startsWith("/internal/") && !req.path.startsWith("/me")) {
+    if (user.readOnly && !["GET", "HEAD"].includes(req.method) && !req.path.startsWith("/internal/") && !req.path.startsWith("/me") && req.path !== "/logout") {
       return res.status(403).json({ error: "View-only access: you can't make changes." });
     }
 
@@ -2657,6 +2660,14 @@ app.post("/login", async (req, res) => {
       return res.json(loginPayload(employee, token));
     }
 
+    // Nutanix logins (people from Nutanix): their dashboard only.
+    const viewer = await nutanixLogin(username, password);
+    if (viewer) {
+      scheduleInternalSave();
+      await logActivity({ user: { role: "nutanix", name: viewer.user.name }, req, section: "Account", action: "Nutanix dashboard login", actorName: viewer.user.name });
+      return res.json(viewer.payload);
+    }
+
     // Refillers log in with their phone number and app PIN.
     if (looksLikePhone(username)) {
       const refiller = await refillerLogin(username, password);
@@ -2677,6 +2688,7 @@ app.post("/login", async (req, res) => {
 // Who is logged in and what they can open (the dashboard checks this regularly).
 app.get("/me", auth, (req, res) => {
   const token = req.headers.authorization.split(" ")[1];
+  if (req.user.role === "nutanix") return res.json(nutanixLoginPayload(req.user, token));
   res.json(loginPayload(req.user.owner ? OWNER_USER : global.internalUsers.find((user) => String(user.id) === String(req.user.userId)), token));
 });
 
@@ -3410,6 +3422,11 @@ registerLocationStockRoutes(app, { auth });
 registerSalesDataRoutes(app, { auth });
 registerNutanixRoutes(app, { auth });
 registerNutanixMailRoutes(app, { auth });
+registerNutanixUserRoutes(app, {
+  auth,
+  usernameTaken: (name) => name === ADMIN_USER || global.internalUsers.some((user) => user.username === name),
+  saveSessions: () => scheduleInternalSave(),
+});
 registerGateRoutes(app, { auth });
 registerSupplyAnalyticsRoutes(app, { auth });
 registerSupplyChallanRoutes(app, { auth });
@@ -4421,7 +4438,7 @@ app.post("/internal/users", auth, (req, res) => {
     const baseUsername = String(name).trim().toLowerCase().replace(/[^a-z0-9]+/g, ".").replace(/^\.|\.$/g, "") || "employee";
     let username = baseUsername;
     let suffix = 2;
-    while (global.internalUsers.some((user) => user.username === username) || username === ADMIN_USER) {
+    while (global.internalUsers.some((user) => user.username === username) || username === ADMIN_USER || global.nutanixUsers?.some((user) => user.username === username)) {
       username = `${baseUsername}${suffix}`;
       suffix += 1;
     }
@@ -4999,6 +5016,7 @@ try {
   ensureSalesData(db);
   // Nutanix dashboard: Nutanix's machines on their own, from the Wendor reports uploaded there.
   await ensureNutanix(db).catch((err) => console.error("NUTANIX SETUP ERROR:", err.message));
+  await ensureNutanixUsers(db).catch((err) => console.error("NUTANIX USERS SETUP ERROR:", err.message));
   // vNetra's daily report emails → the Nutanix dashboard (only when the Gmail env vars are set).
   await ensureNutanixMail(db).catch((err) => console.error("NUTANIX MAIL SETUP ERROR:", err.message));
   if (mailConfigured()) {
